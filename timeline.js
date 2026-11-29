@@ -2,8 +2,8 @@ import {maskOpaqueNodeText,opaqueNodeWarnings} from './opaque-node-text.js';
 import {supportedCueCopyNode,cuePrototypeNote} from './cue-node-copy.js';
 import {storedStoppedWarnings} from './stored-stopped-warnings.js';
 import {hasXmlReference} from './xml-references.js';
-import {scanCueReferences} from './cue-reference-scan.js';
-import {validateRouterTarget} from './patch-setting-to-cue.js';
+import {scanCueReferences,scanCueReferencesInSnapshot} from './cue-reference-scan.js';
+import {validateRouterTarget,validateRouterTargetWithIndex,indexPatchRouters} from './patch-setting-to-cue.js';
 import {parseXmlSpans,selectXmlSpans} from './xml-spans.js';
 import {SaxesParser} from 'saxes';
 import {inspectXml,editXmlCopy,readShowSnapshot,readSnapshotPart,editShowPart,addShowPart} from './xml-copy.js';
@@ -26,6 +26,7 @@ function withClipIndices(timeline){
  const next=new Map();
  return {...timeline,audioClips:timeline.audioClips.map(clip=>{const clipIndex=next.get(clip.audioIndex)??0;next.set(clip.audioIndex,clipIndex+1);return {...clip,clipIndex};})};
 }
+export function inspectTimelineText(xml){return withClipIndices(parseTimeline(xml));}
 export async function inspectTimeline({file}) {
  const {xml,sha256}=await inspectXml({file});return {file,sha256,...withClipIndices(parseTimeline(xml))};
 }
@@ -38,23 +39,43 @@ function xmlAttr(s) {
  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/u.test(s))throw Error('Invalid XML character in cue label');
  return s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll('\t','&#x9;').replaceAll('\n','&#xA;').replaceAll('\r','&#xD;');
 }
-function addCue(xml,{layer,startMs,lengthMs,label}) {
- if(!Number.isInteger(layer)||layer<0)throw Error('Layer must be a non-negative integer');
- if(!Number.isFinite(startMs)||startMs<0||!Number.isFinite(lengthMs)||lengthMs<=0)throw Error('Start must be non-negative and length must be positive milliseconds');
- if(typeof label!=='string'||!label.trim())throw Error('Cue label is required');
- const info=parseTimeline(xml);if(layer>=info.layers.length)throw Error('Layer index is outside the existing layers');
+export function addCuesToTimelineXml(xml,cues){
+ const info=parseTimeline(xml);
  const closings=[...xml.matchAll(/<\/sktimeline\s*>/g)];
  if(closings.length!==1||!/^\s*$/.test(xml.slice(closings[0].index+closings[0][0].length)))throw Error('Nested timeline or trailing XML markup is not supported');
- let id;do{id=`c${Date.now()}_${randomInt(1,1000000000)}`}while(info.cueElements.some(c=>c.attributes.id===id));
- const cue=`<cue id="${id}" layer="${layer}" startMs="${startMs}" lenMs="${lengthMs}" label="${xmlAttr(label)}"/>`;
- const at=closings[0].index,modified=xml.slice(0,at)+cue+xml.slice(at);
- const created=parseTimeline(modified).cueElements.filter(c=>c.path==='sktimeline/cue'&&c.attributes.id===id);
- if(created.length!==1||created[0].attributes.label!==label||created[0].attributes.layer!==String(layer)||created[0].attributes.startMs!==String(startMs)||created[0].attributes.lenMs!==String(lengthMs))throw Error('Cue fields could not be preserved in XML');
- return {id,modified};
+ const existingIds=new Set(info.cueElements.map(c=>c.attributes.id).filter(Boolean));
+ const added=[],snippets=[];
+ for(const {layer,startMs,lengthMs,label} of cues){
+  if(!Number.isInteger(layer)||layer<0)throw Error('Layer must be a non-negative integer');
+  if(!Number.isFinite(startMs)||startMs<0||!Number.isFinite(lengthMs)||lengthMs<=0)throw Error('Start must be non-negative and length must be positive milliseconds');
+  if(typeof label!=='string'||!label.trim())throw Error('Cue label is required');
+  if(layer>=info.layers.length)throw Error('Layer index is outside the existing layers');
+  let id;do{id=`c${Date.now()}_${randomInt(1,1000000000)}`;}while(existingIds.has(id));
+  existingIds.add(id);
+  snippets.push(`<cue id="${id}" layer="${layer}" startMs="${startMs}" lenMs="${lengthMs}" label="${xmlAttr(label)}"/>`);
+  added.push({id,layer,startMs,lengthMs,label});
+ }
+ const at=closings[0].index,modified=xml.slice(0,at)+snippets.join('')+xml.slice(at);
+ const parsed=parseTimeline(modified);
+ const byId=new Map();
+ for(const c of parsed.cueElements){
+  if(c.path!=='sktimeline/cue')continue;
+  const id=c.attributes.id;
+  if(byId.has(id))byId.set(id,null);else byId.set(id,c);
+ }
+ for(const item of added){
+  const created=byId.get(item.id);
+  if(!created||created.attributes.label!==item.label||created.attributes.layer!==String(item.layer)||created.attributes.startMs!==String(item.startMs)||created.attributes.lenMs!==String(item.lengthMs))throw Error('Cue fields could not be preserved in XML');
+ }
+ return {added,modified};
+}
+export function addCueXml(xml,{layer,startMs,lengthMs,label}) {
+ const {added,modified}=addCuesToTimelineXml(xml,[{layer,startMs,lengthMs,label}]);
+ return {id:added[0].id,modified};
 }
 export async function addTimelineCueCopy({source,destination,sha256,layer,startMs,lengthMs,label}) {
  const {xml,sha256:actual}=await inspectXml({file:source});if(actual!==sha256)throw Error('Source changed since inspection');
- const {id,modified}=addCue(xml,{layer,startMs,lengthMs,label});
+ const {id,modified}=addCueXml(xml,{layer,startMs,lengthMs,label});
  const result=await editXmlCopy({source,destination,sha256,edits:[{find:xml,replace:modified}]});
  return {...result,id,layer,startMs,lengthMs,label,note:'A simple cue was added to an offline copy. No action graph was created.'};
 }
@@ -62,9 +83,16 @@ export async function addShowTimelineCueCopy({source,destination,sha256,name,lay
  if(!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
  const show=await readShowSnapshot({file:source});if(show.sha256!==sha256)throw Error('Source changed since inspection');
  if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
- const {text}=readSnapshotPart({snapshot:show,name});const {id,modified}=addCue(text,{layer,startMs,lengthMs,label});
+ const {text}=readSnapshotPart({snapshot:show,name});const {id,modified}=addCueXml(text,{layer,startMs,lengthMs,label});
  const result=await editShowPart({source,destination,sha256,name,edits:[{find:text,replace:modified}]});
  return {...result,id,layer,startMs,lengthMs,label,note:'A simple cue was added to an offline show copy. No action graph was created.'};
+}
+export function addShowTimelineCueInTx(tx,{name,layer,startMs,lengthMs,label}){
+ if(!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {id,modified}=addCueXml(xml,{layer,startMs,lengthMs,label});
+ tx.setPartText(name,modified);
+ return {id,layer,startMs,lengthMs,label};
 }
 function cueGraph(xml,cueId){
  const parser=new SaxesParser();const stack=[];let cue=null,currentNode=null,setting=null,text='',matches=0;
@@ -125,7 +153,7 @@ function remapCueGraph(xml,graph,idMap){
  return result;
 }
 // Only node IDs and connection endpoints have verified remapping semantics.
-function validateGraphReferences(xml,graph,targetShow,allowOpaqueNodeText){
+function validateGraphReferences(xml,graph,targetShow,allowOpaqueNodeText,routerValidator){
  const pattern=/(^|[^A-Za-z0-9_])n\d+([^A-Za-z0-9_]|$)/;
  const pieces=[], validatedRouterSettings=new Set(), opaque=[];
  for(const child of graph.children){
@@ -136,11 +164,12 @@ function validateGraphReferences(xml,graph,targetShow,allowOpaqueNodeText){
    const allRouterSettings=[];const collect=node=>{if(node.name==='setting'&&node.attributes.key==='route.router_target')allRouterSettings.push(node);for(const nested of node.children)collect(nested);};collect(child);
    if(routerSettings.length>1||allRouterSettings.length!==routerSettings.length)throw Error('Invalid router target setting');
    for(const setting of routerSettings){
-    if(!targetShow)throw Error('Router target cannot be validated for a standalone timeline');
+    if(!targetShow&&!routerValidator)throw Error('Router target cannot be validated for a standalone timeline');
     const settingXml=xml.slice(setting.start,setting.end);let value='',depth=0;
     const p=new SaxesParser();p.on('opentag',()=>{if(++depth>1)throw Error('Nested setting content is unsupported')});p.on('text',s=>value+=s);p.on('cdata',s=>value+=s);p.on('closetag',()=>depth--);p.write(settingXml).close();
     if(child.attributes.type!=='action'||!value||value.trim()!==value||Object.keys(setting.attributes).length!==1||(!/^n\d+$/.test(value)&&hasXmlReference(settingXml,pattern)))throw Error('Invalid router target setting');
-    validateRouterTarget(targetShow,value);validatedRouterSettings.add(setting);
+    if(routerValidator)routerValidator(value);else validateRouterTarget(targetShow,value);
+    validatedRouterSettings.add(setting);
     nodeXml=nodeXml.slice(0,setting.start-child.start)+nodeXml.slice(setting.end-child.start);
    }
    if(hasXmlReference(nodeXml,pattern,{ignoreRootId:true}))throw Error('Graph node contains unsupported internal references');
@@ -156,17 +185,51 @@ function validateGraphReferences(xml,graph,targetShow,allowOpaqueNodeText){
  if(hasXmlReference(remaining,pattern)||pieces.some(piece=>hasXmlReference(piece,pattern)))throw Error('Graph contains unsupported internal references');
  return opaque;
 }
-function cueElements(xml,cueId){
- return [...xml.matchAll(/<cue\b(?:[^"'<>]|"[^"]*"|'[^']*')*?(?:\/>|>[\s\S]*?<\/cue\s*>)/g)].filter(match=>{
-  const opening=match[0].match(/^<cue\b(?:[^"'<>]|"[^"]*"|'[^']*')*?>/)[0];
-  let attributes;const parser=new SaxesParser();parser.on('opentag',tag=>{attributes=tag.attributes});
-  parser.write(opening.replace(/\s*\/?>$/,'/>')).close();return attributes.id===cueId;
- });
-}
 function insertCueGraph(xml,cue,graph){
  if(cue.selfClosing){const open=xml.slice(cue.start,cue.openEnd).replace(/\s*\/>$/,'>');return xml.slice(0,cue.start)+open+graph+'</cue>'+xml.slice(cue.end);}
  if(!/^\s*$/.test(xml.slice(cue.openEnd,cue.closeStart)))throw Error('Target cue must be empty or contain only whitespace');
  return xml.slice(0,cue.closeStart)+graph+xml.slice(cue.closeStart);
+}
+function applyCopyCueGraph({xml,sourceXml,name,sourceCueId,targetCueId,maxNodeId,targetShow,allowOpaqueNodeText,routerValidator,skipStoppedWarnings=false}){
+ const src=cueGraph(sourceXml,sourceCueId),target=cueGraph(xml,targetCueId);
+ if(!src.graph||!src.graph.nodes.length)throw Error('Source cue has no graph');
+ if(target.graph)throw Error('Target cue already has a graph');
+ const nodes=src.graph.nodes;const ids=nodes.map(n=>n.id);
+ if(ids.some(id=>!/^n\d+$/.test(id))||new Set(ids).size!==ids.length)throw Error('Graph has unsupported or duplicate node IDs');
+ if(nodes.some(n=>!supportedCueCopyNode(n)))throw Error('Graph contains node types not present in the verified fixture');
+ if(src.graph.connections.some(c=>!ids.includes(c.fromNode)||!ids.includes(c.toNode)))throw Error('Graph has external or invalid connections');
+ let max=maxNodeId;
+ for(const id of ids){const n=Number(id.slice(1));if(!Number.isSafeInteger(n)||n>1000000000)throw Error('Node ID exceeds supported range');max=Math.max(max,n);}
+ if(max+ids.length>1000000000)throw Error('No node IDs remain in the supported range');
+ const idMap=Object.fromEntries(ids.map(id=>[id,`n${++max}`]));
+ const sourceRoot=parseXmlSpans(sourceXml),targetRoot=sourceXml===xml?sourceRoot:parseXmlSpans(xml);
+ const sm=selectXmlSpans(sourceRoot,['sktimeline',{name:'cue',attributes:{id:sourceCueId}}]);
+ if(sm.length!==1||sm[0].selfClosing)throw Error('Unsupported source cue serialization');
+ const gm=selectXmlSpans(sourceRoot,['sktimeline',{name:'cue',attributes:{id:sourceCueId}},'graph']);
+ if(gm.length!==1||gm[0].selfClosing)throw Error('Unsupported graph serialization');
+ const opaque=validateGraphReferences(sourceXml,gm[0],targetShow,allowOpaqueNodeText,routerValidator);
+ const graph=remapCueGraph(sourceXml,gm[0],idMap);
+ const tm=selectXmlSpans(targetRoot,['sktimeline',{name:'cue',attributes:{id:targetCueId}}]);if(tm.length!==1)throw Error('Target cue must occur exactly once');
+ const changed=insertCueGraph(xml,tm[0],graph);
+ const expected={nodes:src.graph.nodes.map(node=>({...node,id:idMap[node.id]})),connections:src.graph.connections.map(connection=>({...connection,fromNode:idMap[connection.fromNode],toNode:idMap[connection.toNode]}))};
+ if(JSON.stringify(cueGraph(changed,targetCueId).graph)!==JSON.stringify(expected))throw Error('Copied graph did not match the selected source and target cues');
+ const warnings=[...(skipStoppedWarnings?[]:storedStoppedWarnings(changed,name).filter(w=>w.scope.cueId===targetCueId&&Object.values(idMap).includes(w.scope.nodeId))),...opaqueNodeWarnings(opaque,name,targetCueId,idMap)];
+ return {changed,idMap,nextMax:max,warnings,hasPrototype:nodes.some(n=>['processor','generator'].includes(n.type))};
+}
+export async function copyCueGraphInTx(tx,{name,sourceName=name,sourceCueId,targetCueId,template,templateSha256,allowOpaqueNodeText,skipStoppedWarnings=false}){
+ if((template===undefined)!==(templateSha256===undefined))throw Error('Provide both template and templateSha256');
+ if(template===undefined&&sourceName===name&&sourceCueId===targetCueId)throw Error('Select two different cues');
+ if(!name?.toLowerCase().endsWith('.sktl')||!sourceName?.toLowerCase().endsWith('.sktl'))throw Error('Select .sktl parts');
+ const xml=tx.getPartText(name);
+ let sourceXml;
+ if(template===undefined)sourceXml=tx.getPartText(sourceName);
+ else sourceXml=await tx.getDonorShowPart(template,templateSha256,sourceName);
+ const maxNodeId=tx.getMaxNodeId();
+ const routerValidator=value=>{tx.patchRouterIndex??=indexPatchRouters(tx.snapshotView());validateRouterTargetWithIndex(tx.patchRouterIndex,value);};
+ const {changed,idMap,nextMax,warnings,hasPrototype}=applyCopyCueGraph({xml,sourceXml,name,sourceCueId,targetCueId,maxNodeId,targetShow:null,allowOpaqueNodeText,routerValidator,skipStoppedWarnings});
+ tx.setPartText(name,changed);
+ tx.bumpMaxNodeId(nextMax);
+ return {sourceName,sourceCueId,targetCueId,idMap,warnings,hasPrototype};
 }
 export async function copyCueGraphInShow({source,destination,sha256,name,sourceName=name,sourceCueId,targetCueId,template,templateSha256,allowOpaqueNodeText}){
  if((template===undefined)!==(templateSha256===undefined))throw Error('Provide both template and templateSha256');
@@ -178,48 +241,19 @@ export async function copyCueGraphInShow({source,destination,sha256,name,sourceN
  if(template!==undefined&&donor.sha256!==templateSha256)throw Error('Template changed since inspection');
  if(!donor.parts.every(p=>p.valid))throw Error('A template part MD5 does not match');
  const xml=readSnapshotPart({snapshot:show,name}).text,sourceXml=readSnapshotPart({snapshot:donor,name:sourceName}).text;
- const src=cueGraph(sourceXml,sourceCueId),target=cueGraph(xml,targetCueId);
- if(!src.graph||!src.graph.nodes.length)throw Error('Source cue has no graph');
- if(target.graph)throw Error('Target cue already has a graph');
- const nodes=src.graph.nodes;const ids=nodes.map(n=>n.id);
- if(ids.some(id=>!/^n\d+$/.test(id))||new Set(ids).size!==ids.length)throw Error('Graph has unsupported or duplicate node IDs');
- if(nodes.some(n=>!supportedCueCopyNode(n)))throw Error('Graph contains node types not present in the verified fixture');
- if(src.graph.connections.some(c=>!ids.includes(c.fromNode)||!ids.includes(c.toNode)))throw Error('Graph has external or invalid connections');
  let max=0;
  for(const entry of show.parts.filter(p=>/\.(?:skf|sktl|sksc|skpr)$/i.test(p.name))){
   const txt=(readSnapshotPart({snapshot:show,name:entry.name})).text;
   for(const id of xmlNodeIds(txt)){if(/^n\d+$/.test(id)){const n=Number(id.slice(1));if(!Number.isSafeInteger(n)||n>1000000000)throw Error('Node ID exceeds supported range');max=Math.max(max,n)}}
  }
- for(const id of ids){const n=Number(id.slice(1));if(!Number.isSafeInteger(n)||n>1000000000)throw Error('Node ID exceeds supported range');max=Math.max(max,n);}
- if(max+ids.length>1000000000)throw Error('No node IDs remain in the supported range');
- const idMap=Object.fromEntries(ids.map(id=>[id,`n${++max}`]));
- const sourceRoot=parseXmlSpans(sourceXml),targetRoot=sourceXml===xml?sourceRoot:parseXmlSpans(xml);
- const sm=selectXmlSpans(sourceRoot,['sktimeline',{name:'cue',attributes:{id:sourceCueId}}]);
- if(sm.length!==1||sm[0].selfClosing)throw Error('Unsupported source cue serialization');
- const gm=selectXmlSpans(sourceRoot,['sktimeline',{name:'cue',attributes:{id:sourceCueId}},'graph']);
- if(gm.length!==1||gm[0].selfClosing)throw Error('Unsupported graph serialization');
- const opaque=validateGraphReferences(sourceXml,gm[0],show,allowOpaqueNodeText);
- const graph=remapCueGraph(sourceXml,gm[0],idMap);
- const tm=selectXmlSpans(targetRoot,['sktimeline',{name:'cue',attributes:{id:targetCueId}}]);if(tm.length!==1)throw Error('Target cue must occur exactly once');
- const changed=insertCueGraph(xml,tm[0],graph);
- const expected={nodes:src.graph.nodes.map(node=>({...node,id:idMap[node.id]})),connections:src.graph.connections.map(connection=>({...connection,fromNode:idMap[connection.fromNode],toNode:idMap[connection.toNode]}))};
- if(JSON.stringify(cueGraph(changed,targetCueId).graph)!==JSON.stringify(expected))throw Error('Copied graph did not match the selected source and target cues');
- const warnings=[...storedStoppedWarnings(changed,name).filter(w=>w.scope.cueId===targetCueId&&Object.values(idMap).includes(w.scope.nodeId)),...opaqueNodeWarnings(opaque,name,targetCueId,idMap)];
+ const {changed,idMap,warnings,hasPrototype}=applyCopyCueGraph({xml,sourceXml,name,sourceCueId,targetCueId,maxNodeId:max,targetShow:show,allowOpaqueNodeText});
  const result=await editShowPart({source,destination,sha256,name,edits:[{find:xml,replace:changed}]});
- return {...result,sourceName,sourceCueId,targetCueId,idMap,warnings,note:'Copied a fixture-supported cue graph into an offline show copy; validate the result in ShowKontrol.'+(nodes.some(n=>['processor','generator'].includes(n.type))?' '+cuePrototypeNote:'')};
+ return {...result,sourceName,sourceCueId,targetCueId,idMap,warnings,note:'Copied a fixture-supported cue graph into an offline show copy; validate the result in ShowKontrol.'+(hasPrototype?' '+cuePrototypeNote:'')};
 }
 
 // Edit only the cue's opening tag, leaving any action graph intact.
-export async function editTimelineCueCopy({source,destination,format,sha256,name,cueId,layer,startMs,lengthMs,label}) {
- if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+export function editTimelineCueXml(xml,{cueId,layer,startMs,lengthMs,label}){
  if(typeof cueId!=='string'||!cueId)throw Error('Cue ID is required');
- let xml,actual;
- if(format==='skshow'){
-  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
-  const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
-  actual=show.sha256;xml=(readSnapshotPart({snapshot:show,name})).text;
- }else ({xml,sha256:actual}=await inspectXml({file:source}));
- if(actual!==sha256)throw Error('Source changed since inspection');
  const info=parseTimeline(xml);
  const cues=info.cueElements.filter(c=>c.path==='sktimeline/cue'&&c.attributes.id===cueId);
  if(cues.length!==1)throw Error('Cue ID must occur exactly once as a direct timeline child');
@@ -246,6 +280,26 @@ export async function editTimelineCueCopy({source,destination,format,sha256,name
  const modified=xml.slice(0,match.start)+changed+xml.slice(match.openEnd);
  const checked=parseTimeline(modified).cueElements.filter(c=>c.path==='sktimeline/cue'&&c.attributes.id===cueId);
  if(checked.length!==1||Object.entries(updates).some(([key,value])=>value!==undefined&&checked[0].attributes[key]!==String(value)))throw Error('Cue edit did not produce requested values');
+ return modified;
+}
+export function editTimelineCueInTx(tx,{name,cueId,layer,startMs,lengthMs,label}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const modified=editTimelineCueXml(xml,{cueId,layer,startMs,lengthMs,label});
+ tx.setPartText(name,modified);
+ return {cueId};
+}
+export async function editTimelineCueCopy({source,destination,format,sha256,name,cueId,layer,startMs,lengthMs,label}) {
+ if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+ if(typeof cueId!=='string'||!cueId)throw Error('Cue ID is required');
+ let xml,actual;
+ if(format==='skshow'){
+  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+  const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
+  actual=show.sha256;xml=(readSnapshotPart({snapshot:show,name})).text;
+ }else ({xml,sha256:actual}=await inspectXml({file:source}));
+ if(actual!==sha256)throw Error('Source changed since inspection');
+ const modified=editTimelineCueXml(xml,{cueId,layer,startMs,lengthMs,label});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};
  const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
  return {...result,cueId,note:'Cue fields changed in an offline copy; existing graph was preserved. Validate in ShowKontrol.'};
@@ -262,20 +316,7 @@ export async function readTrackTemplateDonor(donor) {
  if(actual.toLowerCase()!==donor.sha256.toLowerCase())throw Error('Template donor changed since inspection');
  return xml;
 }
-// New tracks use an empty app-saved timeline as a template.
-export async function createShowTrackCopy({source,destination,sha256,templateName,templateDonor,trackName,partName}) {
- if(!/^[A-Za-z0-9 _-]+$/.test(trackName||'')||!trackName.trim())throw Error('Track name must use letters, digits, spaces, underscores or hyphens');
- if(!/^content\/[A-Za-z0-9_-]+\.sktl$/.test(partName||''))throw Error('Part name must be a content/ timeline filename with letters, digits, underscores or hyphens');
- const show=await readShowSnapshot({file:source});if(show.sha256!==sha256)throw Error('Source changed since inspection');
- if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
- if((templateName===undefined)===(templateDonor===undefined) || (templateName!==undefined && (typeof templateName!=='string'||!templateName.toLowerCase().endsWith('.sktl'))))throw Error('Select exactly one empty timeline template or template donor');
- let template=templateDonor===undefined?undefined:await readTrackTemplateDonor(templateDonor);
- for(const part of show.parts.filter(p=>p.name.toLowerCase().endsWith('.sktl'))){
-  const xml=(readSnapshotPart({snapshot:show,name:part.name})).text, info=parseTimeline(xml);
-  if(info.attributes.name?.toLowerCase()===trackName.toLowerCase())throw Error('Track name already exists');
-  if(part.name===templateName)template=xml;
- }
- if(!template)throw Error('Timeline template was not found');
+function buildTrackFromTemplate(template,trackName){
  const info=parseTimeline(template);if(info.cueElements.length||info.attributes.media||info.attributes.mediaWave||info.attributes.mediaGrid||info.attributes.mediaStructS||info.attributes.mediaStructE||info.attributes.mediaStructL)throw Error('Template must be empty and have no media');
  // Only clone the structure observed in the app-saved empty track fixture.
  const stack=[];const allowed=new Set(['sktimeline','sktimeline/titles','sktimeline/layers','sktimeline/layers/layer','sktimeline/audio']);
@@ -292,11 +333,65 @@ export async function createShowTrackCopy({source,destination,sha256,templateNam
  const changed=opening.slice(0,selected.start)+xmlAttr(trackName)+opening.slice(selected.end);
  const text=template.slice(0,root.start)+changed+template.slice(root.openEnd);
  if(parseTimeline(text).attributes.name!==trackName)throw Error('Track name could not be preserved in XML');
+ return text;
+}
+export async function createShowTrackInTx(tx,{templateName,templateDonor,trackName,partName}){
+ if(!/^[A-Za-z0-9 _-]+$/.test(trackName||'')||!trackName.trim())throw Error('Track name must use letters, digits, spaces, underscores or hyphens');
+ if(!/^content\/[A-Za-z0-9_-]+\.sktl$/.test(partName||''))throw Error('Part name must be a content/ timeline filename with letters, digits, underscores or hyphens');
+ if((templateName===undefined)===(templateDonor===undefined) || (templateName!==undefined && (typeof templateName!=='string'||!templateName.toLowerCase().endsWith('.sktl'))))throw Error('Select exactly one empty timeline template or template donor');
+ let template=templateDonor===undefined?undefined:await readTrackTemplateDonor(templateDonor);
+ for(const part of tx.parts.filter(p=>p.name.toLowerCase().endsWith('.sktl'))){
+  const xml=tx.getPartText(part.name), info=parseTimeline(xml);
+  if(info.attributes.name?.toLowerCase()===trackName.toLowerCase())throw Error('Track name already exists');
+  if(part.name===templateName)template=xml;
+ }
+ if(!template)throw Error('Timeline template was not found');
+ const text=buildTrackFromTemplate(template,trackName);
+ tx.addPartText(partName,text);
+ return {trackName,partName};
+}
+// New tracks use an empty app-saved timeline as a template.
+export async function createShowTrackCopy({source,destination,sha256,templateName,templateDonor,trackName,partName}) {
+ if(!/^[A-Za-z0-9 _-]+$/.test(trackName||'')||!trackName.trim())throw Error('Track name must use letters, digits, spaces, underscores or hyphens');
+ if(!/^content\/[A-Za-z0-9_-]+\.sktl$/.test(partName||''))throw Error('Part name must be a content/ timeline filename with letters, digits, underscores or hyphens');
+ const show=await readShowSnapshot({file:source});if(show.sha256!==sha256)throw Error('Source changed since inspection');
+ if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
+ if((templateName===undefined)===(templateDonor===undefined) || (templateName!==undefined && (typeof templateName!=='string'||!templateName.toLowerCase().endsWith('.sktl'))))throw Error('Select exactly one empty timeline template or template donor');
+ let template=templateDonor===undefined?undefined:await readTrackTemplateDonor(templateDonor);
+ for(const part of show.parts.filter(p=>p.name.toLowerCase().endsWith('.sktl'))){
+  const xml=(readSnapshotPart({snapshot:show,name:part.name})).text, info=parseTimeline(xml);
+  if(info.attributes.name?.toLowerCase()===trackName.toLowerCase())throw Error('Track name already exists');
+  if(part.name===templateName)template=xml;
+ }
+ if(!template)throw Error('Timeline template was not found');
+ const text=buildTrackFromTemplate(template,trackName);
  if(templateDonor!==undefined)await readTrackTemplateDonor(templateDonor);
  const result=await addShowPart({source,destination,sha256,name:partName,text});
  return {...result,trackName,...(templateDonor===undefined?{templateName}:{templateDonor}),note:'Added an empty timeline part to an offline show copy. The set list is unchanged. Validate in ShowKontrol.'};
 }
 
+function buildCueDeletion(xml,{cueId,deleteGraph}){
+ const info=parseTimeline(xml);const cues=info.cueElements.filter(c=>c.path==='sktimeline/cue'&&c.attributes.id===cueId);
+ if(cues.length!==1)throw Error('Cue ID must occur exactly once as a direct timeline child');
+ const graph=cueGraph(xml,cueId).graph;if(graph&&!deleteGraph)throw Error('Cue has an action graph; set deleteGraph to true to remove it');
+ const candidates=[...xml.matchAll(/<cue\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:\/>|>[\s\S]*?<\/cue\s*>)/g)].filter(m=>{
+  let attrs;const p=new SaxesParser();p.on('opentag',tag=>{if(!attrs)attrs=tag.attributes});p.write(m[0]).close();return attrs.id===cueId;
+ });
+ if(candidates.length!==1)throw Error('Unsupported or ambiguous cue serialization');
+ const m=candidates[0],modified=xml.slice(0,m.index)+xml.slice(m.index+m[0].length);parseTimeline(modified);
+ return {graph,modified};
+}
+export function deleteTimelineCueInTx(tx,{name,cueId,deleteGraph=false}){
+ if(typeof cueId!=='string'||!cueId)throw Error('Cue ID is required');
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {graph,modified}=buildCueDeletion(xml,{cueId,deleteGraph});
+ const scan=scanCueReferencesInSnapshot(tx.snapshotView(),{name,cueId});
+ if(scan.diagnosticsTruncated||scan.diagnostics.some(d=>/\.(?:skf|sktl|sksc|skls|skpr|skcp)$/i.test(d.part)))throw Error('A supported XML part could not be scanned for references');
+ if(scan.referencesTotal)throw Error('Cue or graph node has surviving XML references');
+ tx.setPartText(name,modified);
+ return {cueId,deletedGraph:!!graph};
+}
 export async function deleteTimelineCueCopy({source,destination,format,sha256,name,cueId,deleteGraph=false}) {
  if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
  if(typeof cueId!=='string'||!cueId)throw Error('Cue ID is required');
@@ -307,14 +402,7 @@ export async function deleteTimelineCueCopy({source,destination,format,sha256,na
   actual=show.sha256;xml=(readSnapshotPart({snapshot:show,name})).text;
  }else ({xml,sha256:actual}=await inspectXml({file:source}));
  if(actual!==sha256)throw Error('Source changed since inspection');
- const info=parseTimeline(xml);const cues=info.cueElements.filter(c=>c.path==='sktimeline/cue'&&c.attributes.id===cueId);
- if(cues.length!==1)throw Error('Cue ID must occur exactly once as a direct timeline child');
- const graph=cueGraph(xml,cueId).graph;if(graph&&!deleteGraph)throw Error('Cue has an action graph; set deleteGraph to true to remove it');
- const candidates=[...xml.matchAll(/<cue\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:\/>|>[\s\S]*?<\/cue\s*>)/g)].filter(m=>{
-  let attrs;const p=new SaxesParser();p.on('opentag',tag=>{if(!attrs)attrs=tag.attributes});p.write(m[0]).close();return attrs.id===cueId;
- });
- if(candidates.length!==1)throw Error('Unsupported or ambiguous cue serialization');
- const m=candidates[0],modified=xml.slice(0,m.index)+xml.slice(m.index+m[0].length);parseTimeline(modified);
+ const {graph,modified}=buildCueDeletion(xml,{cueId,deleteGraph});
  if(format==='skshow'){
   const scan=await scanCueReferences({file:source,name,cueId,sha256});
   if(scan.diagnosticsTruncated||scan.diagnostics.some(d=>/\.(?:skf|sktl|sksc|skls|skpr|skcp)$/i.test(d.part)))throw Error('A supported XML part could not be scanned for references');
@@ -330,15 +418,8 @@ export async function deleteTimelineCueCopy({source,destination,format,sha256,na
  return {...result,cueId,deletedGraph:!!graph,note:format==='sktl'?'Deleted a cue from an offline timeline copy. Other show parts cannot be checked; validate in ShowKontrol.':'Deleted a cue from an offline show copy. Literal XML references were checked; binary, encoded and external references may be missed. Validate in ShowKontrol.'};
 }
 
-export async function setCueGraphNodeStoppedCopy({source,destination,format,sha256,name,cueId,nodeId,stopped}){
- if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+export function setCueGraphNodeStoppedXml(xml,{cueId,nodeId,stopped}){
  if(typeof cueId!=='string'||!cueId||!/^[A-Za-z0-9_.:-]+$/.test(nodeId||'')||typeof stopped!=='boolean')throw Error('Invalid cue ID, node ID or stopped state');
- let xml,actual;
- if(format==='skshow'){
-  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
-  const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
- }else ({xml,sha256:actual}=await inspectXml({file:source}));
- if(actual!==sha256)throw Error('Source changed since inspection');
  const graph=cueGraph(xml,cueId).graph;if(!graph)throw Error('Cue has no action graph');
  if(graph.nodes.filter(n=>n.id===nodeId).length!==1)throw Error('Node ID must occur exactly once in cue graph');
  const root=parseXmlSpans(xml),nodes=selectXmlSpans(root,['sktimeline',{name:'cue',attributes:{id:cueId}},'graph',{name:'node',attributes:{id:nodeId}}]);
@@ -364,10 +445,49 @@ export async function setCueGraphNodeStoppedCopy({source,destination,format,sha2
  let modified=xml;for(const e of edits.sort((a,b)=>b.start-a.start))modified=modified.slice(0,e.start)+e.value+modified.slice(e.end);
  const checked=cueGraph(modified,cueId).graph.nodes.filter(n=>n.id===nodeId);
  if(checked.length!==1||(hasAttr&&checked[0].stopped!==(stopped?'1':'0'))||(setting&&checked[0].settings.filter(s=>s.key==='node.stopped'&&s.value===(stopped?'true':'false')).length!==1))throw Error('Stopped state edit could not be verified');
+ return modified;
+}
+export async function setCueGraphNodeStoppedCopy({source,destination,format,sha256,name,cueId,nodeId,stopped}){
+ if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+ if(typeof cueId!=='string'||!cueId||!/^[A-Za-z0-9_.:-]+$/.test(nodeId||'')||typeof stopped!=='boolean')throw Error('Invalid cue ID, node ID or stopped state');
+ let xml,actual;
+ if(format==='skshow'){
+  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+  const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
+ }else ({xml,sha256:actual}=await inspectXml({file:source}));
+ if(actual!==sha256)throw Error('Source changed since inspection');
+ const modified=setCueGraphNodeStoppedXml(xml,{cueId,nodeId,stopped});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
  return {...result,cueId,nodeId,stopped,note:'Changed explicit stopped state in an offline copy. ShowKontrol acceptance is unverified.'};
 }
 
+export function editCueGraphSettingXml(xml,{cueId,nodeId,key,value}){
+ if(!/^[A-Za-z0-9_.:-]+$/.test(nodeId||'')||!/^[A-Za-z0-9_.:-]+$/.test(key||''))throw Error('Unsupported node ID or setting key');
+ if(typeof cueId!=='string'||!cueId||typeof value!=='string'||/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/u.test(value))throw Error('Invalid cue ID or setting value');
+ const graph=cueGraph(xml,cueId).graph;if(!graph)throw Error('Cue has no action graph');
+ const nodes=graph.nodes.filter(n=>n.id===nodeId);if(nodes.length!==1)throw Error('Node ID must occur exactly once in cue graph');
+ if(nodes[0].settings.filter(s=>s.key===key).length!==1)throw Error('Setting must exist exactly once in selected node');
+ if(key==='node.stopped'){
+  if(!['true','false'].includes(value))throw Error('node.stopped value must be exactly true or false');
+  return setCueGraphNodeStoppedXml(xml,{cueId,nodeId,stopped:value==='true'});
+ }
+ const root=parseXmlSpans(xml),settings=selectXmlSpans(root,['sktimeline',{name:'cue',attributes:{id:cueId}},'graph',{name:'node',attributes:{id:nodeId}},'settings',{name:'setting',attributes:{key}}]);
+ if(settings.length!==1)throw Error('Unsupported or ambiguous setting serialization');
+ const setting=settings[0],encoded=value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+ const opening=xml.slice(setting.start,setting.openEnd);
+ const replacement=setting.selfClosing?opening.replace(/\s*\/>$/,'>')+encoded+'</setting>':opening+encoded+xml.slice(setting.closeStart,setting.end);
+ const modified=xml.slice(0,setting.start)+replacement+xml.slice(setting.end);
+ const checked=cueGraph(modified,cueId).graph?.nodes.filter(n=>n.id===nodeId);
+ if(checked?.length!==1||checked[0].settings.filter(s=>s.key===key&&s.value===value).length!==1)throw Error('Cue graph setting edit did not produce requested value');
+ return modified;
+}
+export function editCueGraphSettingInTx(tx,{name,cueId,nodeId,key,value}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const modified=editCueGraphSettingXml(xml,{cueId,nodeId,key,value});
+ tx.setPartText(name,modified);
+ return {cueId,nodeId,key,value};
+}
 export async function editCueGraphSettingCopy({source,destination,format,sha256,name,cueId,nodeId,key,value}){
  if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
  if(!/^[A-Za-z0-9_.:-]+$/.test(nodeId||'')||!/^[A-Za-z0-9_.:-]+$/.test(key||''))throw Error('Unsupported node ID or setting key');
@@ -378,22 +498,7 @@ export async function editCueGraphSettingCopy({source,destination,format,sha256,
   const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=(readSnapshotPart({snapshot:show,name})).text;
  }else ({xml,sha256:actual}=await inspectXml({file:source}));
  if(actual!==sha256)throw Error('Source changed since inspection');
- const graph=cueGraph(xml,cueId).graph;if(!graph)throw Error('Cue has no action graph');
- const nodes=graph.nodes.filter(n=>n.id===nodeId);if(nodes.length!==1)throw Error('Node ID must occur exactly once in cue graph');
- if(nodes[0].settings.filter(s=>s.key===key).length!==1)throw Error('Setting must exist exactly once in selected node');
- if(key==='node.stopped'){
-  if(!['true','false'].includes(value))throw Error('node.stopped value must be exactly true or false');
-  const {stopped:_,...result}=await setCueGraphNodeStoppedCopy({source,destination,format,sha256,name,cueId,nodeId,stopped:value==='true'});
-  return {...result,key,value,note:'Changed an existing cue graph setting in an offline copy. Value semantics and ShowKontrol acceptance are not validated.'};
- }
- const root=parseXmlSpans(xml),settings=selectXmlSpans(root,['sktimeline',{name:'cue',attributes:{id:cueId}},'graph',{name:'node',attributes:{id:nodeId}},'settings',{name:'setting',attributes:{key}}]);
- if(settings.length!==1)throw Error('Unsupported or ambiguous setting serialization');
- const setting=settings[0],encoded=value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
- const opening=xml.slice(setting.start,setting.openEnd);
- const replacement=setting.selfClosing?opening.replace(/\s*\/>$/,'>')+encoded+'</setting>':opening+encoded+xml.slice(setting.closeStart,setting.end);
- const modified=xml.slice(0,setting.start)+replacement+xml.slice(setting.end);
- const checked=cueGraph(modified,cueId).graph?.nodes.filter(n=>n.id===nodeId);
- if(checked?.length!==1||checked[0].settings.filter(s=>s.key===key&&s.value===value).length!==1)throw Error('Cue graph setting edit did not produce requested value');
+ const modified=editCueGraphSettingXml(xml,{cueId,nodeId,key,value});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
  return {...result,cueId,nodeId,key,value,note:'Changed an existing cue graph setting in an offline copy. Value semantics and ShowKontrol acceptance are not validated.'};
 }
@@ -487,19 +592,11 @@ export async function addCueGraphSettingCopy({source,destination,format,sha256,n
 }
 
 // Edit only existing attributes on a direct audio clip. Text fields follow the add-clip limits.
-export async function editTimelineAudioClipCopy({source,destination,format,sha256,name,audioIndex,clipIndex,attributes}) {
+export function editTimelineAudioClipXml(xml,{audioIndex,clipIndex,attributes}){
  const allowed=['name','file','wave','grid','pps','offsetMs','vol','trimStartMs','trimEndMs','fadeInMs','fadeOutMs'];
- if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
  if(!Number.isSafeInteger(audioIndex)||audioIndex<0||!Number.isSafeInteger(clipIndex)||clipIndex<0)throw Error('Audio and clip indices must be non-negative integers');
  if(!attributes||typeof attributes!=='object'||Array.isArray(attributes)||!Object.keys(attributes).length||Object.entries(attributes).some(([key,value])=>!allowed.includes(key)||typeof value!=='string'))throw Error('Provide supported attributes as strings');
  for(const key of ['name','file','wave','grid'])if(Object.hasOwn(attributes,key)&&(attributes[key].length>4096||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(attributes[key])))throw Error(`Clip ${key} must be at most 4096 characters without control characters`);
- let xml,actual;
- if(format==='skshow'){
-  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
-  const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
-  actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
- }else ({xml,sha256:actual}=await inspectXml({file:source}));
- if(actual!==sha256)throw Error('Source changed since inspection');
  parseTimeline(xml);
  const root=parseXmlSpans(xml),lanes=root.children.filter(n=>n.name==='audio');
  const clip=lanes[audioIndex]?.children.filter(n=>n.name==='clip')[clipIndex];
@@ -522,13 +619,59 @@ export async function editTimelineAudioClipCopy({source,destination,format,sha25
  const modified=xml.slice(0,clip.start)+changed+xml.slice(clip.openEnd);
  const checked=parseXmlSpans(modified).children.filter(n=>n.name==='audio')[audioIndex]?.children.filter(n=>n.name==='clip')[clipIndex];
  if(!checked||Object.entries(attributes).some(([key,value])=>checked.attributes[key]!==value))throw Error('Clip edit did not preserve requested values');
+ const previous=Object.fromEntries(Object.keys(attributes).map(key=>[key,clip.attributes[key]]));
+ return {modified,previous};
+}
+export function editTimelineAudioClipInTx(tx,{name,audioIndex,clipIndex,attributes}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {modified,previous}=editTimelineAudioClipXml(xml,{audioIndex,clipIndex,attributes});
+ tx.setPartText(name,modified);
+ return {audioIndex,clipIndex,attributes,previous};
+}
+export async function editTimelineAudioClipCopy({source,destination,format,sha256,name,audioIndex,clipIndex,attributes}) {
+ const allowed=['name','file','wave','grid','pps','offsetMs','vol','trimStartMs','trimEndMs','fadeInMs','fadeOutMs'];
+ if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+ if(!Number.isSafeInteger(audioIndex)||audioIndex<0||!Number.isSafeInteger(clipIndex)||clipIndex<0)throw Error('Audio and clip indices must be non-negative integers');
+ if(!attributes||typeof attributes!=='object'||Array.isArray(attributes)||!Object.keys(attributes).length||Object.entries(attributes).some(([key,value])=>!allowed.includes(key)||typeof value!=='string'))throw Error('Provide supported attributes as strings');
+ for(const key of ['name','file','wave','grid'])if(Object.hasOwn(attributes,key)&&(attributes[key].length>4096||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(attributes[key])))throw Error(`Clip ${key} must be at most 4096 characters without control characters`);
+ let xml,actual;
+ if(format==='skshow'){
+  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+  const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');
+  actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
+ }else ({xml,sha256:actual}=await inspectXml({file:source}));
+ if(actual!==sha256)throw Error('Source changed since inspection');
+ const {modified,previous}=editTimelineAudioClipXml(xml,{audioIndex,clipIndex,attributes});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};
  const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
- const previous=Object.fromEntries(Object.keys(attributes).map(key=>[key,clip.attributes[key]]));
  return {...result,audioIndex,clipIndex,attributes,previous,note:`Changed existing audio clip attributes in an offline copy.${Object.hasOwn(attributes,'file')?' The new file is not opened; media format, duration against the trims, waveform caches and media.map rows are not checked.':''} Value meanings and ShowKontrol acceptance are not validated.`};
 }
 
 // Add a clip shaped like the R27 imported-WAV fixture to an existing lane.
+export function addTimelineAudioClipXml(xml,{audioIndex,clip}){
+ if(!Number.isSafeInteger(audioIndex)||audioIndex<0)throw Error('Audio index must be a non-negative integer');
+ if(!clip||typeof clip!=='object'||Array.isArray(clip))throw Error('Clip is required');
+ const keys=['name','file','wave','grid','pps','offsetMs','trimStartMs','trimEndMs','fadeInMs','fadeOutMs'];
+ if(Object.keys(clip).some(k=>!keys.includes(k))||keys.some(k=>typeof clip[k]!=='string'||clip[k].length>4096||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(clip[k])))throw Error('Provide all supported clip fields as strings without control characters');
+ if(!clip.name||!clip.file)throw Error('Clip name and file are required');
+ for(const k of ['pps','offsetMs','trimStartMs','trimEndMs','fadeInMs','fadeOutMs'])if(!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(clip[k])||!Number.isFinite(Number(clip[k])))throw Error(`Invalid non-negative numeric clip field: ${k}`);
+ if(Number(clip.trimEndMs)<=Number(clip.trimStartMs))throw Error('trimEndMs must exceed trimStartMs');
+ const duration=Number(clip.trimEndMs)-Number(clip.trimStartMs);if(Number(clip.fadeInMs)>duration||Number(clip.fadeOutMs)>duration)throw Error('Fade exceeds clip duration');
+ parseTimeline(xml);
+ const lane=parseXmlSpans(xml).children.filter(n=>n.name==='audio')[audioIndex];if(!lane)throw Error('Audio lane does not exist');
+ const entry='<clip '+keys.map(k=>`${k}="${xmlAttr(clip[k])}"`).join(' ')+'/>';
+ let modified;if(lane.selfClosing){const open=xml.slice(lane.start,lane.openEnd).replace(/\s*\/>$/,'>');modified=xml.slice(0,lane.start)+open+entry+'</audio>'+xml.slice(lane.end);}else modified=xml.slice(0,lane.closeStart)+entry+xml.slice(lane.closeStart);
+ const parsed=parseTimeline(modified),matching=parsed.audioClips.filter(c=>c.audioIndex===audioIndex);if(!matching.length||keys.some(k=>matching.at(-1).attributes[k]!==clip[k]))throw Error('Clip could not be preserved');
+ return {modified,clipIndex:matching.length-1};
+}
+export function addTimelineAudioClipInTx(tx,{name,audioIndex,clip}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {modified,clipIndex}=addTimelineAudioClipXml(xml,{audioIndex,clip});
+ tx.setPartText(name,modified);
+ return {audioIndex,clipIndex};
+}
 export async function addTimelineAudioClipCopy({source,destination,format,sha256,name,audioIndex,clip}) {
  if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
  if(!Number.isSafeInteger(audioIndex)||audioIndex<0)throw Error('Audio index must be a non-negative integer');
@@ -544,13 +687,10 @@ export async function addTimelineAudioClipCopy({source,destination,format,sha256
   if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
   const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
  }else ({xml,sha256:actual}=await inspectXml({file:source}));
- if(actual!==sha256)throw Error('Source changed since inspection');parseTimeline(xml);
- const lane=parseXmlSpans(xml).children.filter(n=>n.name==='audio')[audioIndex];if(!lane)throw Error('Audio lane does not exist');
- const entry='<clip '+keys.map(k=>`${k}="${xmlAttr(clip[k])}"`).join(' ')+'/>';
- let modified;if(lane.selfClosing){const open=xml.slice(lane.start,lane.openEnd).replace(/\s*\/>$/,'>');modified=xml.slice(0,lane.start)+open+entry+'</audio>'+xml.slice(lane.end);}else modified=xml.slice(0,lane.closeStart)+entry+xml.slice(lane.closeStart);
- const parsed=parseTimeline(modified),matching=parsed.audioClips.filter(c=>c.audioIndex===audioIndex);if(!matching.length||keys.some(k=>matching.at(-1).attributes[k]!==clip[k]))throw Error('Clip could not be preserved');
+ if(actual!==sha256)throw Error('Source changed since inspection');
+ const {modified,clipIndex}=addTimelineAudioClipXml(xml,{audioIndex,clip});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
- return {...result,audioIndex,clipIndex:matching.length-1,note:'Added an offline clip using an observed imported-WAV structure. Media files and waveform caches are not copied or generated. App acceptance and playback are unverified.'};
+ return {...result,audioIndex,clipIndex,note:'Added an offline clip using an observed imported-WAV structure. Media files and waveform caches are not copied or generated. App acceptance and playback are unverified.'};
 }
 
 // Find where a new lane goes. A deck-bearing timeline keeps its lanes before the unique deck.
@@ -568,6 +708,24 @@ function audioLaneInsertion(xml,root,lanes){
 }
 
 // Insert an empty audio lane using the app-saved R27 lane shape.
+export function addTimelineAudioLaneXml(xml,{laneName,follow}){
+ if(typeof laneName!=='string'||!laneName.trim()||laneName.length>4096||/[\x00-\x1f\ufffe\uffff]/u.test(laneName))throw Error('Lane name must be a nonempty single-line string');
+ if(typeof follow!=='boolean')throw Error('follow must be a boolean');
+ const parsed=parseTimeline(xml),root=parseXmlSpans(xml);
+ const lanes=root.children.filter(n=>n.name==='audio');if(lanes.some(n=>n.attributes.name===laneName))throw Error('Audio lane name already exists');
+ const {pos,position}=audioLaneInsertion(xml,root,lanes);
+ const entry=`<audio name="${xmlAttr(laneName)}" follow="${follow?'1':'0'}"/>`,modified=xml.slice(0,pos)+entry+xml.slice(pos);
+ const verified=parseTimeline(modified),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ if(verified.audio.length!==parsed.audio.length+1||!same(verified.audio.at(-1),{name:laneName,follow:follow?'1':'0'})||!same(verified.audio.slice(0,-1),parsed.audio)||!same(verified.audioClips,parsed.audioClips))throw Error('Audio lane could not be preserved');
+ return {modified,audioIndex:lanes.length,laneName,follow,position};
+}
+export function addTimelineAudioLaneInTx(tx,{name,laneName,follow}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {modified,audioIndex,position}=addTimelineAudioLaneXml(xml,{laneName,follow});
+ tx.setPartText(name,modified);
+ return {audioIndex,laneName,follow,position};
+}
 export async function addTimelineAudioLaneCopy({source,destination,format,sha256,name,laneName,follow}) {
  if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
  if(typeof laneName!=='string'||!laneName.trim()||laneName.length>4096||/[\x00-\x1f\ufffe\uffff]/u.test(laneName))throw Error('Lane name must be a nonempty single-line string');
@@ -575,14 +733,10 @@ export async function addTimelineAudioLaneCopy({source,destination,format,sha256
  let xml,actual;if(format==='skshow'){
   if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
  }else ({xml,sha256:actual}=await inspectXml({file:source}));
- if(actual!==sha256)throw Error('Source changed since inspection');const parsed=parseTimeline(xml),root=parseXmlSpans(xml);
- const lanes=root.children.filter(n=>n.name==='audio');if(lanes.some(n=>n.attributes.name===laneName))throw Error('Audio lane name already exists');
- const {pos,position}=audioLaneInsertion(xml,root,lanes);
- const entry=`<audio name="${xmlAttr(laneName)}" follow="${follow?'1':'0'}"/>`,modified=xml.slice(0,pos)+entry+xml.slice(pos);
- const verified=parseTimeline(modified),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
- if(verified.audio.length!==parsed.audio.length+1||!same(verified.audio.at(-1),{name:laneName,follow:follow?'1':'0'})||!same(verified.audio.slice(0,-1),parsed.audio)||!same(verified.audioClips,parsed.audioClips))throw Error('Audio lane could not be preserved');
+ if(actual!==sha256)throw Error('Source changed since inspection');
+ const {modified,audioIndex,position}=addTimelineAudioLaneXml(xml,{laneName,follow});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
- return {...result,audioIndex:lanes.length,laneName,follow,position,note:`Added an offline lane using an app-saved structure ${position==='before_deck'?'before the deck':'at the end of the lanes that follow layers in a deckless timeline, as in the app-saved empty track'}. App acceptance and follow behavior are unverified.`};
+ return {...result,audioIndex,laneName,follow,position,note:`Added an offline lane using an app-saved structure ${position==='before_deck'?'before the deck':'at the end of the lanes that follow layers in a deckless timeline, as in the app-saved empty track'}. App acceptance and follow behavior are unverified.`};
 }
 
 // Read one timeline and, for a show, the other XML parts that may hold references (set lists name tracks and sets only).
@@ -606,17 +760,30 @@ const directClips=(root,audioIndex)=>root.children.filter(n=>n.name==='audio')[a
 const clipList=xml=>parseTimeline(xml).audioClips.map(c=>JSON.stringify([c.audioIndex,c.attributes]));
 
 // Remove one direct audio clip element. Every other byte is unchanged.
-export async function removeTimelineAudioClipCopy({source,destination,format,sha256,name,audioIndex,clipIndex}) {
+export function removeTimelineAudioClipXml(xml,{audioIndex,clipIndex}){
  if(!Number.isSafeInteger(audioIndex)||audioIndex<0||!Number.isSafeInteger(clipIndex)||clipIndex<0)throw Error('Audio and clip indices must be non-negative integers');
- const {xml}=await readTimelineSource({source,format,sha256,name});
+ parseTimeline(xml);
  const clip=directClips(parseXmlSpans(xml),audioIndex)?.[clipIndex];
  if(!clip)throw Error('Audio clip index is outside the existing direct clips');
  if(hasIdentity(clip))throw Error('Clip carries an id attribute; references to it cannot be checked');
  const modified=xml.slice(0,clip.start)+xml.slice(clip.end);
  const before=clipList(xml),after=clipList(modified),flat=parseTimeline(xml).audioClips.findIndex(c=>c.audioIndex===audioIndex)+clipIndex;
  before.splice(flat,1);if(after.join('\n')!==before.join('\n'))throw Error('Clip removal did not preserve the other clips');
+ return {modified,removed:clip.attributes,remainingClips:directClips(parseXmlSpans(modified),audioIndex).length};
+}
+export function removeTimelineAudioClipInTx(tx,{name,audioIndex,clipIndex}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {modified,removed,remainingClips}=removeTimelineAudioClipXml(xml,{audioIndex,clipIndex});
+ tx.setPartText(name,modified);
+ return {audioIndex,clipIndex,removed,remainingClips};
+}
+export async function removeTimelineAudioClipCopy({source,destination,format,sha256,name,audioIndex,clipIndex}) {
+ if(!Number.isSafeInteger(audioIndex)||audioIndex<0||!Number.isSafeInteger(clipIndex)||clipIndex<0)throw Error('Audio and clip indices must be non-negative integers');
+ const {xml}=await readTimelineSource({source,format,sha256,name});
+ const {modified,removed,remainingClips}=removeTimelineAudioClipXml(xml,{audioIndex,clipIndex});
  const result=await writeTimelineEdit({format,source,destination,sha256,name,xml,modified});
- return {...result,audioIndex,clipIndex,removed:clip.attributes,remainingClips:directClips(parseXmlSpans(modified),audioIndex).length,note:'Removed one audio clip in an offline copy. Later clips in the lane move down one index. Media files and media.map rows are unchanged. ShowKontrol acceptance is unverified.'};
+ return {...result,audioIndex,clipIndex,removed,remainingClips,note:'Removed one audio clip in an offline copy. Later clips in the lane move down one index. Media files and media.map rows are unchanged. ShowKontrol acceptance is unverified.'};
 }
 
 // A lane name equal to an attribute value or element text elsewhere may be a reference.
@@ -635,11 +802,7 @@ export function laneNameReference(xml,laneName){
  parser.write(xml).close();return found;
 }
 
-// Remove one direct audio lane. Clips go only with removeClips; any other lane content is rejected.
-export async function removeTimelineAudioLaneCopy({source,destination,format,sha256,name,audioIndex,removeClips=false}) {
- if(!Number.isSafeInteger(audioIndex)||audioIndex<0)throw Error('Audio index must be a non-negative integer');
- if(typeof removeClips!=='boolean')throw Error('removeClips must be a boolean');
- const {xml,parts}=await readTimelineSource({source,format,sha256,name,withParts:true});
+function buildRemoveAudioLane(xml,parts,selfLabel,{audioIndex,removeClips}){
  const lane=parseXmlSpans(xml).children.filter(n=>n.name==='audio')[audioIndex];
  if(!lane)throw Error('Audio lane does not exist');
  if(lane.children.some(n=>n.name!=='clip'))throw Error('Audio lane contains unsupported content');
@@ -647,13 +810,31 @@ export async function removeTimelineAudioLaneCopy({source,destination,format,sha
  if(lane.children.length&&!removeClips)throw Error('Audio lane contains clips; set removeClips to true');
  if(hasIdentity(lane))throw Error('Audio lane or clip carries an id attribute; references to it cannot be checked');
  const modified=xml.slice(0,lane.start)+xml.slice(lane.end),laneName=lane.attributes.name;
- if(laneName)for(const item of [{name:format==='skshow'?name:source,xml:modified},...parts])if(laneNameReference(item.xml,laneName))throw Error(`Audio lane name ${JSON.stringify(laneName)} appears literally in ${item.name}; it may be a reference`);
+ if(laneName)for(const item of [{name:selfLabel,xml:modified},...parts])if(laneNameReference(item.xml,laneName))throw Error(`Audio lane name ${JSON.stringify(laneName)} appears literally in ${item.name}; it may be a reference`);
  const before=parseTimeline(xml),after=parseTimeline(modified);
  const expected=before.audioClips.filter(c=>c.audioIndex!==audioIndex).map(c=>JSON.stringify([c.audioIndex>audioIndex?c.audioIndex-1:c.audioIndex,c.attributes]));
  const lanesExpected=before.audio.filter((_,i)=>i!==audioIndex).map(a=>JSON.stringify(a));
  if(after.audio.map(a=>JSON.stringify(a)).join('\n')!==lanesExpected.join('\n')||clipList(modified).join('\n')!==expected.join('\n'))throw Error('Lane removal did not preserve the other lanes');
+ return {modified,removed:lane.attributes,removedClips:lane.children.map(c=>c.attributes)};
+}
+export function removeTimelineAudioLaneInTx(tx,{name,audioIndex,removeClips=false}){
+ if(!Number.isSafeInteger(audioIndex)||audioIndex<0)throw Error('Audio index must be a non-negative integer');
+ if(typeof removeClips!=='boolean')throw Error('removeClips must be a boolean');
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);parseTimeline(xml);
+ const parts=tx.parts.filter(p=>p.name!==name&&/\.(?:skf|sktl|sksc|skpr|skcp)$/i.test(p.name)).map(p=>({name:p.name,xml:tx.getPartText(p.name)}));
+ const {modified,removed,removedClips}=buildRemoveAudioLane(xml,parts,name,{audioIndex,removeClips});
+ tx.setPartText(name,modified);
+ return {audioIndex,removed,removedClips};
+}
+// Remove one direct audio lane. Clips go only with removeClips; any other lane content is rejected.
+export async function removeTimelineAudioLaneCopy({source,destination,format,sha256,name,audioIndex,removeClips=false}) {
+ if(!Number.isSafeInteger(audioIndex)||audioIndex<0)throw Error('Audio index must be a non-negative integer');
+ if(typeof removeClips!=='boolean')throw Error('removeClips must be a boolean');
+ const {xml,parts}=await readTimelineSource({source,format,sha256,name,withParts:true});
+ const {modified,removed,removedClips}=buildRemoveAudioLane(xml,parts,format==='skshow'?name:source,{audioIndex,removeClips});
  const result=await writeTimelineEdit({format,source,destination,sha256,name,xml,modified});
- return {...result,audioIndex,removed:lane.attributes,removedClips:lane.children.map(c=>c.attributes),note:'Removed one audio lane in an offline copy. Later lanes move down one index; whether anything refers to lanes by position is unknown. Literal name references in supported XML were checked. Media files and media.map rows are unchanged. ShowKontrol acceptance is unverified.'};
+ return {...result,audioIndex,removed,removedClips,note:'Removed one audio lane in an offline copy. Later lanes move down one index; whether anything refers to lanes by position is unknown. Literal name references in supported XML were checked. Media files and media.map rows are unchanged. ShowKontrol acceptance is unverified.'};
 }
 
 // Lane names and order have app meaning that offline copies cannot observe. The R27 manual
@@ -729,6 +910,16 @@ async function readLaneSource({source,format,sha256,name}){
  if(actual!==sha256)throw Error('Source changed since inspection');
  parseTimeline(xml);return {xml,parts};
 }
+function readLaneSourceInTx(tx,name){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);parseTimeline(xml);
+ const parts=[];
+ for(const p of tx.parts.filter(p=>p.name!==name&&LANE_REFERENCE_PARTS.test(p.name))){
+  let text;try{text=tx.getPartText(p.name);}catch{throw Error(`A part that may reference lanes cannot be read: ${p.name}`);}
+  parts.push({name:p.name,xml:text});
+ }
+ return {xml,parts};
+}
 const scanned=(label,fn)=>{try{return fn();}catch{throw Error(`${label} could not be scanned for lane references`);}};
 
 // Check names that leave or enter the lane definitions against literal references elsewhere.
@@ -784,6 +975,21 @@ export function moveAudioLaneXml(xml,{audioIndex,laneName,toIndex}){
 }
 
 const laneNote='Lanes have no IDs. Literal name references and fields that mention audio, lane or video in supported XML were checked; external files such as REAPER projects, set lists and computed references were not. ShowKontrol acceptance is unverified.';
+
+export function renameTimelineAudioLaneInTx(tx,{name,audioIndex,laneName,newName}){
+ const {xml,parts}=readLaneSourceInTx(tx,name);
+ const {modified,lane}=renameAudioLaneXml(xml,{audioIndex,laneName,newName});
+ checkLaneNamesUnreferenced([{name,xml:modified},...parts],[laneName,newName]);
+ tx.setPartText(name,modified);
+ return {audioIndex,previousName:laneName,laneName:newName,lane};
+}
+export function moveTimelineAudioLaneInTx(tx,{name,audioIndex,laneName,toIndex}){
+ const {xml,parts}=readLaneSourceInTx(tx,name);
+ const {modified,indexMap,lanes}=moveAudioLaneXml(xml,{audioIndex,laneName,toIndex});
+ checkLaneOrderUnreferenced(parts);
+ tx.setPartText(name,modified);
+ return {audioIndex:toIndex,fromIndex:audioIndex,laneName,indexMap,lanes};
+}
 
 // Rename one direct audio lane in a new .sktl or .skshow copy.
 export async function renameTimelineAudioLaneCopy({source,destination,format,sha256,name,audioIndex,laneName,newName}){

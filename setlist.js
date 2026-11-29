@@ -56,9 +56,9 @@ async function loadShow(file,name){
  const xml=readSnapshotPart({snapshot:show,name}).text;return {show,xml,sets:parseSetlist(xml)};
 }
 export async function inspectShowSetlist({file,name}){const {show,sets}=await loadShow(file,name);return {file,name,sha256:show.sha256,sets};}
-export async function addShowSetlistTrackCopy({source,destination,sha256,name,setName,trackName}){
+
+function buildSetlistTrackAddition({show,xml,sets,setName,trackName}){
  if(typeof setName!=='string'||!setName||typeof trackName!=='string'||!trackName)throw Error('Set name and track name are required');
- const {show,xml,sets}=await loadShow(source,name);if(show.sha256!==sha256)throw Error('Source changed since inspection');
  const selected=sets.filter(s=>s.name===setName);if(selected.length!==1)throw Error('Set name must occur exactly once');
  if(selected[0].tracks.includes(trackName))throw Error('Track already exists in this set');
  let tracks=0;
@@ -77,13 +77,26 @@ export async function addShowSetlistTrackCopy({source,destination,sha256,name,se
  const modified=xml.slice(0,match.index)+changed+xml.slice(match.index+match[0].length);
  const expected=structuredClone(sets);expected[sets.indexOf(selected[0])].tracks.push(trackName);
  if(JSON.stringify(parseSetlist(modified))!==JSON.stringify(expected))throw Error('Set list edit did not produce the expected track order');
+ return modified;
+}
+
+export function addShowSetlistTrackInTx(tx,{name,setName,trackName}){
+ if(!name||!name.toLowerCase().endsWith('.skls'))throw Error('Select a .skls part');
+ const xml=tx.getPartText(name),sets=parseSetlist(xml);
+ const modified=buildSetlistTrackAddition({show:tx.snapshotView(),xml,sets,setName,trackName});
+ tx.setPartText(name,modified);
+ return {setName,trackName};
+}
+
+export async function addShowSetlistTrackCopy({source,destination,sha256,name,setName,trackName}){
+ if(typeof setName!=='string'||!setName||typeof trackName!=='string'||!trackName)throw Error('Set name and track name are required');
+ const {show,xml,sets}=await loadShow(source,name);if(show.sha256!==sha256)throw Error('Source changed since inspection');
+ const modified=buildSetlistTrackAddition({show,xml,sets,setName,trackName});
  const result=await editShowPart({source,destination,sha256,name,edits:[{find:xml,replace:modified}]});
  return {...result,setName,trackName,note:'Added a track entry to an offline set list copy. Validate in ShowKontrol.'};
 }
 
-// Set and entry operations are restricted to the fixture's simple serialization.
-export async function editShowSetlistCopy({source,destination,sha256,name,operation,setName,newSetName,index,toIndex,allowContentRemoval}){
- const {show,xml,sets}=await loadShow(source,name);if(show.sha256!==sha256)throw Error('Source changed since inspection');
+function buildSetlistEdit({show,xml,sets,name,operation,setName,newSetName,index,toIndex,allowContentRemoval}){
  if(!['create_set','remove_set','move_set','remove_track','move_track'].includes(operation))throw Error('Unsupported set list operation');
  let modified,expectedSets,moved;
  if(operation==='create_set'){
@@ -154,6 +167,21 @@ export async function editShowSetlistCopy({source,destination,sha256,name,operat
  }
  const resultSets=parseSetlist(modified);
  if(expectedSets&&JSON.stringify(resultSets)!==JSON.stringify(expectedSets))throw Error('Set list edit did not produce the expected track order');
+ return {modified,moved};
+}
+
+export function editShowSetlistInTx(tx,{name,operation,setName,newSetName,index,toIndex,allowContentRemoval}){
+ if(!name||!name.toLowerCase().endsWith('.skls'))throw Error('Select a .skls part');
+ const xml=tx.getPartText(name),sets=parseSetlist(xml);
+ const {modified,moved}=buildSetlistEdit({show:tx.snapshotView(),xml,sets,name,operation,setName,newSetName,index,toIndex,allowContentRemoval});
+ tx.setPartText(name,modified);
+ return {operation,...(moved?{move:moved}:{})};
+}
+
+// Set and entry operations are restricted to the fixture's simple serialization.
+export async function editShowSetlistCopy({source,destination,sha256,name,operation,setName,newSetName,index,toIndex,allowContentRemoval}){
+ const {show,xml,sets}=await loadShow(source,name);if(show.sha256!==sha256)throw Error('Source changed since inspection');
+ const {modified,moved}=buildSetlistEdit({show,xml,sets,name,operation,setName,newSetName,index,toIndex,allowContentRemoval});
  const result=await editShowPart({source,destination,sha256,name,edits:[{find:xml,replace:modified}]});
  return {...result,operation,...(moved?{move:moved}:{}),note:operation==='remove_set'?'Changed an offline set list copy. Literal references in supported XML parts were checked; encoded, computed, external and binary references and ShowKontrol acceptance are not verified.':'Changed an offline set list copy. Validate in ShowKontrol.'};
 }

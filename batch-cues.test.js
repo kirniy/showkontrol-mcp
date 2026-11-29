@@ -19,6 +19,7 @@ test('batch errors preserve source and clean intermediate copies',async t=>{
  const {sha256}=await inspectShowTimeline({file:source,name:'a.sktl'});const cue={name:'a.sktl',layer:0,startMs:0,lengthMs:100,label:'First'};
  await assert.rejects(addShowTimelineCuesCopy({source,destination,sha256,cues:[cue,{...cue,layer:9}]}),/outside/);
  await assert.rejects(addShowTimelineCuesCopy({source,destination,sha256:'0'.repeat(64),cues:[cue]}),/changed/);
+ await assert.rejects(addShowTimelineCuesCopy({source,destination,cues:[cue]}),/changed/);
  await assert.rejects(addShowTimelineCuesCopy({source,destination,sha256,cues:[]}),/between 1 and 100/);
  assert.equal(await readFile(source,'utf8'),input);assert.deepEqual(await readdir(dir),['in.skshow']);
 });
@@ -34,6 +35,6 @@ test('batch keeps at most two intermediate show files during processing',async t
    try{maxFiles=Math.max(maxFiles,(await readdir(path.join(dir,name))).filter(n=>n.endsWith('.skshow')).length)}catch(e){if(e.code!=='ENOENT')throw e;}
   }
  }
- const result=await task;assert.equal(result.cues.length,8);assert.ok(maxFiles>0);assert.ok(maxFiles<=2,`observed ${maxFiles} intermediate files`);
+ const result=await task;assert.equal(result.cues.length,8);assert.ok(maxFiles<=1,`observed ${maxFiles} intermediate files`);
  assert.deepEqual((await readdir(dir)).sort(),['in.skshow','out.skshow']);
 });

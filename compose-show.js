@@ -1,18 +1,22 @@
-import {cloneMediaTrackCopy} from './clone-media-track.js';
-import {mkdtemp, link, rm} from 'node:fs/promises';
 import path from 'node:path';
-import {inspectShow} from './xml-copy.js';
-import {createShowTrackCopy, addShowTimelineCueCopy, copyCueGraphInShow, editCueGraphSettingCopy, inspectShowTimeline, editTimelineAudioClipCopy, addTimelineAudioLaneCopy, addTimelineAudioClipCopy, removeTimelineAudioClipCopy, removeTimelineAudioLaneCopy, renameTimelineAudioLaneCopy, moveTimelineAudioLaneCopy, editTimelineCueCopy, deleteTimelineCueCopy, readTrackTemplateDonor} from './timeline.js';
-import {addShowSetlistTrackCopy, editShowSetlistCopy, inspectShowSetlist} from './setlist.js';
-import {assembleMixedCueGraphShowCopy} from './cue-graph-mixed.js';
-import {editTimelineLayerCopy} from './layers.js';
-import {copyPatchSettingToCueShowCopy} from './patch-setting-to-cue.js';
-import {compositionWarnings, survivingOpaqueWarnings} from './composition-warnings.js';
+import {cloneMediaTrackInTx} from './clone-media-track.js';
+import {openShowTransaction} from './xml-copy.js';
+import {
+ createShowTrackInTx, addShowTimelineCueInTx, copyCueGraphInTx, editCueGraphSettingInTx,
+ inspectTimelineText, editTimelineAudioClipInTx, addTimelineAudioLaneInTx, addTimelineAudioClipInTx,
+ removeTimelineAudioClipInTx, removeTimelineAudioLaneInTx, renameTimelineAudioLaneInTx,
+ moveTimelineAudioLaneInTx, editTimelineCueInTx, deleteTimelineCueInTx, readTrackTemplateDonor
+} from './timeline.js';
+import {addShowSetlistTrackInTx, editShowSetlistInTx, parseSetlist} from './setlist.js';
+import {assembleMixedCueGraphInTx} from './cue-graph-mixed.js';
+import {editTimelineLayerInTx} from './layers.js';
+import {copyPatchSettingToCueInTx} from './patch-setting-to-cue.js';
+import {compositionWarningsInSnapshot, survivingOpaqueWarningsInSnapshot} from './composition-warnings.js';
 
 // Check audio removal selectors against the timeline before the audio stage and order them so earlier removals do not shift later ones.
-async function planAudioRemovals({file, name, audioClips, audioClipEdits, audioClipRemovals, audioLaneRemovals}) {
+function planAudioRemovalsInTx(tx, {name, audioClips, audioClipEdits, audioClipRemovals, audioLaneRemovals}) {
  if (!audioClipRemovals?.length && !audioLaneRemovals?.length) return {clips: [], lanes: []};
- const {audioClips: clips, audio} = await inspectShowTimeline({file, name});
+ const {audioClips: clips, audio} = inspectTimelineText(tx.getPartText(name));
  const counts = audio.map((_, index) => clips.filter(c => c.audioIndex === index).length);
  const lanes = new Set(), removedClips = new Set();
  for (const item of audioLaneRemovals || []) {
@@ -33,7 +37,7 @@ async function planAudioRemovals({file, name, audioClips, audioClipEdits, audioC
  return {clips: (audioClipRemovals || []).map((item, order) => ({...item, order})).sort(byIndex), lanes: (audioLaneRemovals || []).map((item, order) => ({...item, order})).sort(byIndex)};
 }
 
-// Compose only structures supported by the existing offline writers.
+// Compose only structures supported by the existing offline writers, executing all steps in memory on one ShowTransaction.
 export async function composeShowCopy({source, destination, sha256, templateName, templateDonor, mediaClone, trackName, partName, existingPartName, cues, donor, set, layerOperations, audioClipEdits, audioLanes, audioClips, audioClipRemovals, audioLaneRemovals, audioLaneOperations, cueRemovals, cueEdits, graphSettingEdits}) {
  if (!path.isAbsolute(source) || !path.isAbsolute(destination) || path.resolve(source) === path.resolve(destination)) throw Error('Source and destination must be different absolute paths');
  const existing = existingPartName !== undefined;
@@ -43,6 +47,15 @@ export async function composeShowCopy({source, destination, sha256, templateName
  if (existing) partName = existingPartName;
  if (layerOperations !== undefined && (!Array.isArray(layerOperations) || layerOperations.some(op => !op || typeof op !== 'object' || Array.isArray(op) || !['append', 'rename', 'move', 'remove'].includes(op.operation) || typeof op.layerName !== 'string' || !op.layerName || (['append', 'rename'].includes(op.operation) ? typeof op.newName !== 'string' || !op.newName.trim() || op.targetIndex !== undefined : op.newName !== undefined || (op.operation === 'move' ? !Number.isSafeInteger(op.targetIndex) || op.targetIndex < 0 : op.targetIndex !== undefined))))) throw Error('Layer operations require a valid operation, layer name and operation-specific fields');
  if (audioLanes !== undefined && (!Array.isArray(audioLanes) || audioLanes.length > 100)) throw Error('Audio lanes must be an array of at most 100 entries');
+ if (audioLanes !== undefined) {
+  const seenLaneNames = new Set();
+  for (const lane of audioLanes) {
+   if (typeof lane?.laneName === 'string') {
+    if (seenLaneNames.has(lane.laneName)) throw Error(`Duplicate audio lane name in composition: ${JSON.stringify(lane.laneName)}`);
+    seenLaneNames.add(lane.laneName);
+   }
+  }
+ }
  if (audioClips !== undefined && (!Array.isArray(audioClips) || audioClips.length > 100)) throw Error('Audio clips must be an array of at most 100 entries');
  if (audioClipEdits !== undefined && (!Array.isArray(audioClipEdits) || audioClipEdits.length > 100)) throw Error('Audio clip edits must be an array of at most 100 entries');
  if (audioClipRemovals !== undefined && (!Array.isArray(audioClipRemovals) || audioClipRemovals.length > 100 || audioClipRemovals.some(item => !item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['audioIndex', 'clipIndex'].includes(k)) || !Number.isSafeInteger(item.audioIndex) || item.audioIndex < 0 || !Number.isSafeInteger(item.clipIndex) || item.clipIndex < 0))) throw Error('Audio clip removals must be an array of at most 100 {audioIndex, clipIndex} entries');
@@ -67,147 +80,168 @@ export async function composeShowCopy({source, destination, sha256, templateName
  }
  if (set && (!set.name || !set.setName)) throw Error('Set requires a set list part name and set name');
  if (set?.createIfMissing !== undefined && typeof set.createIfMissing !== 'boolean') throw Error('createIfMissing must be a boolean');
- const initial = await inspectShow({file: source});
- if (initial.sha256 !== sha256) throw Error('Source changed since inspection');
- const dir = await mkdtemp(path.join(path.dirname(destination), '.showkontrol-compose-'));
- let current = source, currentHash = sha256, published = false, result, index = 0, cloneReceipt;
+
+ const tx = await openShowTransaction({source, sha256});
+ let cloneReceipt;
  const added = [], opaqueWarnings = [];
- try {
-  const step = async fn => {
-   const next = path.join(dir, `${index++}.skshow`);
-   const value = await fn(next);
-   const info = await inspectShow({file: next});
-   if (current !== source) await rm(current);
-   current = next; currentHash = info.sha256;
-   return value;
-  };
-  if (existing) await inspectShowTimeline({file: current, name: partName});
-  else if (cloning) cloneReceipt = await step(next => cloneMediaTrackCopy({source: current, destination: next, sha256: currentHash, ...mediaClone, trackName, partName}));
-  else await step(next => createShowTrackCopy({source: current, destination: next, sha256: currentHash, templateName, templateDonor, trackName, partName}));
-  if (cloneReceipt) opaqueWarnings.push(...cloneReceipt.warnings);
-  for (const operation of layerOperations || []) await step(next => editTimelineLayerCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, operation: operation.operation, layerName: operation.layerName, newName: operation.newName, targetIndex: operation.targetIndex}));
-  // Existing-audio selectors refer to the timeline before any audio operation. Added lanes and clips are appended, so they do not shift these indices; removals run last, in descending order.
-  const audioPlan = await planAudioRemovals({file: current, name: partName, audioClips, audioClipEdits, audioClipRemovals, audioLaneRemovals});
-  const addedAudioLanes = [];
-  for (const lane of audioLanes || []) {
-   const created = await step(next => addTimelineAudioLaneCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, laneName: lane?.laneName, follow: lane?.follow}));
-   addedAudioLanes.push({laneName: created.laneName, audioIndex: created.audioIndex});
-  }
-  for (const item of audioClips || []) {
-   if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['audioIndex','laneName','clip'].includes(k)) || ((item.audioIndex !== undefined) === (item.laneName !== undefined))) throw Error('Audio clip needs exactly one audioIndex or new laneName selector');
-   const audioIndex = item.laneName !== undefined ? addedAudioLanes.find(lane => lane.laneName === item.laneName)?.audioIndex : item.audioIndex;
-   if (audioIndex === undefined) throw Error('Audio clip laneName must select a lane added in this composition');
-   await step(next => addTimelineAudioClipCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, audioIndex, clip: item.clip}));
-  }
-  const editedAudioClips = [];
-  for (const edit of audioClipEdits || []) {
-   const edited = await step(next => editTimelineAudioClipCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, audioIndex: edit?.audioIndex, clipIndex: edit?.clipIndex, attributes: edit?.attributes}));
-   editedAudioClips.push({audioIndex: edited.audioIndex, clipIndex: edited.clipIndex, attributes: edited.attributes, previous: edited.previous});
-  }
-  const removedAudioClips = [], removedAudioLanes = [];
-  for (const {audioIndex, clipIndex, order} of audioPlan.clips) {
-   const removed = await step(next => removeTimelineAudioClipCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, audioIndex, clipIndex}));
-   removedAudioClips[order] = {audioIndex, clipIndex, attributes: removed.removed};
-  }
-  for (const {audioIndex, removeClips, order} of audioPlan.lanes) {
-   const removed = await step(next => removeTimelineAudioLaneCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, audioIndex, removeClips}));
-   removedAudioLanes[order] = {audioIndex, attributes: removed.removed, clips: removed.removedClips};
-  }
-  for (const lane of addedAudioLanes) lane.audioIndex -= audioPlan.lanes.filter(r => r.audioIndex < lane.audioIndex).length;
-  // Lane renames and moves run after every other audio operation, in order; each index addresses the lanes left by the previous step.
-  const laneOperations = [];
-  for (const [operationIndex, op] of (audioLaneOperations || []).entries()) {
-   const common = {source: current, sha256: currentHash, format: 'skshow', name: partName, audioIndex: op.audioIndex, laneName: op.laneName};
-   if (op.operation === 'rename') {
-    const renamed = await step(next => renameTimelineAudioLaneCopy({...common, destination: next, newName: op.newName}));
-    for (const lane of addedAudioLanes) if (lane.audioIndex === op.audioIndex) lane.finalLaneName = renamed.laneName;
-    laneOperations.push({operationIndex, operation: 'rename', audioIndex: op.audioIndex, previousName: renamed.previousName, laneName: renamed.laneName});
-   } else {
-    const moved = await step(next => moveTimelineAudioLaneCopy({...common, destination: next, toIndex: op.toIndex}));
-    const map = new Map(moved.indexMap.map(m => [m.from, m.to]));
-    for (const lane of addedAudioLanes) if (map.has(lane.audioIndex)) lane.audioIndex = map.get(lane.audioIndex);
-    laneOperations.push({operationIndex, operation: 'move', fromIndex: moved.fromIndex, audioIndex: moved.audioIndex, laneName: moved.laneName, indexMap: moved.indexMap});
-   }
-  }
-  const resolveId = (item, field, sourceField, mapping) => {
-   if (cloning) {
-    if (item?.[field] !== undefined || typeof item?.[sourceField] !== 'string' || !Object.hasOwn(mapping || {}, item[sourceField])) throw Error(`Clone requires a valid ${sourceField} selector`);
-    return mapping[item[sourceField]];
-   }
-   if (item?.[sourceField] !== undefined) throw Error(`${sourceField} requires mediaClone`);
-   return item?.[field];
-  };
-  for (const removal of cueRemovals || []) await step(next => deleteTimelineCueCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, cueId: resolveId(removal, 'cueId', 'sourceCueId', cloneReceipt?.cueMapping), deleteGraph: removal.deleteGraph}));
-  for (const edit of cueEdits || []) await step(next => editTimelineCueCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, cueId: resolveId(edit, 'cueId', 'sourceCueId', cloneReceipt?.cueMapping), layer: edit?.layer, startMs: edit?.startMs, lengthMs: edit?.lengthMs, label: edit?.label}));
-  for (const edit of graphSettingEdits || []) {
-   const cueId = resolveId(edit, 'cueId', 'sourceCueId', cloneReceipt?.cueMapping), nodeId = resolveId(edit, 'nodeId', 'sourceNodeId', cloneReceipt?.nodeMapping);
-   await step(next => editCueGraphSettingCopy({source: current, destination: next, sha256: currentHash, format: 'skshow', name: partName, cueId, nodeId, key: edit?.key, value: edit?.value}));
-  }
-  for (const cue of cues) {
-   const {layer, startMs, lengthMs, label} = cue || {};
-   const created = await step(next => addShowTimelineCueCopy({source: current, destination: next, sha256: currentHash, name: partName, layer, startMs, lengthMs, label}));
-   const item = {id: created.id, layer, startMs, lengthMs, label};
-   const selectedDonor = cue?.donor === undefined ? donor : cue.donor;
-   if (cue?.mixedGraph !== undefined) {
-    const assembled = await step(next => assembleMixedCueGraphShowCopy({...cue.mixedGraph, source: current, destination: next, sha256: currentHash, name: partName, cueId: created.id}));
-    opaqueWarnings.push(...assembled.warnings.filter(w => w.code === 'opaque_node_references_unverified'));
-    item.nodeIds = assembled.nodeIds;
-    for (const {nodeIndex, key, value} of cue.settings || []) {
-     if (nodeIndex >= assembled.nodeIds.length) throw Error(`Mixed graph has no node at index: ${nodeIndex}`);
-     await step(next => editCueGraphSettingCopy({source: current, destination: next, format: 'skshow', sha256: currentHash, name: partName, cueId: created.id, nodeId: assembled.nodeIds[nodeIndex], key, value}));
-    }
-   } else if (selectedDonor) {
-    const copied = await step(next => copyCueGraphInShow({source: current, destination: next, sha256: currentHash, name: partName, sourceName: selectedDonor.name, sourceCueId: selectedDonor.cueId, targetCueId: created.id, template: selectedDonor.file, templateSha256: selectedDonor.sha256, allowOpaqueNodeText: selectedDonor.allowOpaqueNodeText}));
-    opaqueWarnings.push(...copied.warnings.filter(w => w.code === 'opaque_node_references_unverified'));
-    item.idMap = copied.idMap;
-    for (const {nodeId, key, value} of cue.settings || []) {
-     if (!Object.hasOwn(copied.idMap, nodeId)) throw Error(`Donor graph has no node ID: ${nodeId}`);
-     await step(next => editCueGraphSettingCopy({source: current, destination: next, format: 'skshow', sha256: currentHash, name: partName, cueId: created.id, nodeId: copied.idMap[nodeId], key, value}));
-    }
-   }
-   for (const setting of cue.patchSettings || []) {
-    let nodeId;
-    if (cue.mixedGraph !== undefined) {
-     if (setting.nodeIndex >= item.nodeIds.length) throw Error(`Mixed graph has no node at index: ${setting.nodeIndex}`);
-     nodeId = item.nodeIds[setting.nodeIndex];
-    } else {
-     if (!Object.hasOwn(item.idMap, setting.nodeId)) throw Error(`Donor graph has no node ID: ${setting.nodeId}`);
-     nodeId = item.idMap[setting.nodeId];
-    }
-    const {template, templateFormat, templateSha256, templateNodeId, key, allowOpaqueNodeText} = setting;
-    const copiedSetting = await step(next => copyPatchSettingToCueShowCopy({source: current, destination: next, sha256: currentHash, name: partName, cueId: created.id, nodeId, template, templateFormat, templateSha256, templateNodeId, key, allowOpaqueNodeText}));
-    opaqueWarnings.push(...(copiedSetting.warnings || []).filter(w => w.code === 'opaque_node_references_unverified'));
-   }
-   for (const setting of cue.postPatchSettings || []) {
-    let nodeId;
-    if (cue.mixedGraph !== undefined) {
-     if (setting.nodeIndex >= item.nodeIds.length) throw Error(`Mixed graph has no node at index: ${setting.nodeIndex}`);
-     nodeId = item.nodeIds[setting.nodeIndex];
-    } else {
-     if (!Object.hasOwn(item.idMap, setting.nodeId)) throw Error(`Donor graph has no node ID: ${setting.nodeId}`);
-     nodeId = item.idMap[setting.nodeId];
-    }
-    await step(next => editCueGraphSettingCopy({source: current, destination: next, format: 'skshow', sha256: currentHash, name: partName, cueId: created.id, nodeId, key: setting.key, value: setting.value}));
-   }
-   added.push(item);
-  }
-  if (set) {
-   if (set.createIfMissing) {
-    const {sets} = await inspectShowSetlist({file: current, name: set.name});
-    const matches = sets.filter(item => item.name === set.setName);
-    if (matches.length > 1) throw Error('Set name must occur exactly once');
-    if (matches.length === 0) await step(next => editShowSetlistCopy({source: current, destination: next, sha256: currentHash, name: set.name, operation: 'create_set', newSetName: set.setName}));
-   }
-   await step(next => addShowSetlistTrackCopy({source: current, destination: next, sha256: currentHash, name: set.name, setName: set.setName, trackName}));
-  }
-  const warnings = [...await compositionWarnings(current, currentHash, [partName]), ...await survivingOpaqueWarnings(current, currentHash, opaqueWarnings)];
-  if (templateDonor !== undefined) await readTrackTemplateDonor(templateDonor);
-  await link(current, destination); published = true;
-  if (cloneReceipt) { const {warnings: ignored, ...receipt} = cloneReceipt; cloneReceipt = receipt; }
-  result = {destination, sha256: currentHash, ...(existing ? {existingPartName} : {trackName, partName}), cues: added, audioLanes: addedAudioLanes, ...(editedAudioClips.length ? {audioClipEdits: editedAudioClips} : {}), ...(removedAudioClips.length || removedAudioLanes.length ? {audioRemovals: {clips: removedAudioClips, lanes: removedAudioLanes}} : {}), ...(laneOperations.length ? {audioLaneOperations: laneOperations} : {}), ...(cloneReceipt ? {mediaClone: {...cloneReceipt, destination}} : {}), warnings, ...(set ? {set} : {}), note: 'Offline copy uses fixture-supported structures only. Media authoring and ShowKontrol compatibility are not validated.'};
- } finally {
-  try { await rm(dir, {recursive: true, force: true}); }
-  catch (error) { if (!published) throw error; result.cleanupWarning = `Published copy is valid, but temporary directory cleanup failed: ${dir}: ${error.message}`; }
+
+ if (existing) {
+  if (!partName.toLowerCase().endsWith('.sktl')) throw Error('Select a .sktl part');
+  inspectTimelineText(tx.getPartText(partName));
+ } else if (cloning) {
+  cloneReceipt = await cloneMediaTrackInTx(tx, {...mediaClone, trackName, partName});
+ } else {
+  await createShowTrackInTx(tx, {templateName, templateDonor, trackName, partName});
  }
- return result;
+ if (cloneReceipt) opaqueWarnings.push(...cloneReceipt.warnings);
+
+ for (const operation of layerOperations || []) {
+  editTimelineLayerInTx(tx, {name: partName, operation: operation.operation, layerName: operation.layerName, newName: operation.newName, targetIndex: operation.targetIndex});
+ }
+
+ // Existing-audio selectors refer to the timeline before any audio operation. Added lanes and clips are appended, so they do not shift these indices; removals run last, in descending order.
+ const audioPlan = planAudioRemovalsInTx(tx, {name: partName, audioClips, audioClipEdits, audioClipRemovals, audioLaneRemovals});
+ const addedAudioLanes = [];
+ for (const lane of audioLanes || []) {
+  const created = addTimelineAudioLaneInTx(tx, {name: partName, laneName: lane?.laneName, follow: lane?.follow});
+  addedAudioLanes.push({laneName: created.laneName, audioIndex: created.audioIndex});
+ }
+ for (const item of audioClips || []) {
+  if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['audioIndex','laneName','clip'].includes(k)) || ((item.audioIndex !== undefined) === (item.laneName !== undefined))) throw Error('Audio clip needs exactly one audioIndex or new laneName selector');
+  let audioIndex;
+  if (item.laneName !== undefined) {
+   const matches = addedAudioLanes.filter(lane => lane.laneName === item.laneName);
+   if (matches.length > 1) throw Error(`Audio clip laneName ${JSON.stringify(item.laneName)} matches multiple lanes in this composition`);
+   if (matches.length !== 1) throw Error('Audio clip laneName must select a lane added in this composition');
+   audioIndex = matches[0].audioIndex;
+  } else {
+   audioIndex = item.audioIndex;
+  }
+  addTimelineAudioClipInTx(tx, {name: partName, audioIndex, clip: item.clip});
+ }
+ const editedAudioClips = [];
+ for (const edit of audioClipEdits || []) {
+  const edited = editTimelineAudioClipInTx(tx, {name: partName, audioIndex: edit?.audioIndex, clipIndex: edit?.clipIndex, attributes: edit?.attributes});
+  editedAudioClips.push({audioIndex: edited.audioIndex, clipIndex: edited.clipIndex, attributes: edited.attributes, previous: edited.previous});
+ }
+ const removedAudioClips = [], removedAudioLanes = [];
+ for (const {audioIndex, clipIndex, order} of audioPlan.clips) {
+  const removed = removeTimelineAudioClipInTx(tx, {name: partName, audioIndex, clipIndex});
+  removedAudioClips[order] = {audioIndex, clipIndex, attributes: removed.removed};
+ }
+ for (const {audioIndex, removeClips, order} of audioPlan.lanes) {
+  const removed = removeTimelineAudioLaneInTx(tx, {name: partName, audioIndex, removeClips});
+  removedAudioLanes[order] = {audioIndex, attributes: removed.removed, clips: removed.removedClips};
+ }
+ for (const lane of addedAudioLanes) lane.audioIndex -= audioPlan.lanes.filter(r => r.audioIndex < lane.audioIndex).length;
+
+ // Lane renames and moves run after every other audio operation, in order; each index addresses the lanes left by the previous step.
+ const laneOperations = [];
+ for (const [operationIndex, op] of (audioLaneOperations || []).entries()) {
+  const common = {name: partName, audioIndex: op.audioIndex, laneName: op.laneName};
+  if (op.operation === 'rename') {
+   const renamed = renameTimelineAudioLaneInTx(tx, {...common, newName: op.newName});
+   for (const lane of addedAudioLanes) if (lane.audioIndex === op.audioIndex) lane.finalLaneName = renamed.laneName;
+   laneOperations.push({operationIndex, operation: 'rename', audioIndex: op.audioIndex, previousName: renamed.previousName, laneName: renamed.laneName});
+  } else {
+   const moved = moveTimelineAudioLaneInTx(tx, {...common, toIndex: op.toIndex});
+   const map = new Map(moved.indexMap.map(m => [m.from, m.to]));
+   for (const lane of addedAudioLanes) if (map.has(lane.audioIndex)) lane.audioIndex = map.get(lane.audioIndex);
+   laneOperations.push({operationIndex, operation: 'move', fromIndex: moved.fromIndex, audioIndex: moved.audioIndex, laneName: moved.laneName, indexMap: moved.indexMap});
+  }
+ }
+
+ const resolveId = (item, field, sourceField, mapping) => {
+  if (cloning) {
+   if (item?.[field] !== undefined || typeof item?.[sourceField] !== 'string' || !Object.hasOwn(mapping || {}, item[sourceField])) throw Error(`Clone requires a valid ${sourceField} selector`);
+   return mapping[item[sourceField]];
+  }
+  if (item?.[sourceField] !== undefined) throw Error(`${sourceField} requires mediaClone`);
+  return item?.[field];
+ };
+ for (const removal of cueRemovals || []) deleteTimelineCueInTx(tx, {name: partName, cueId: resolveId(removal, 'cueId', 'sourceCueId', cloneReceipt?.cueMapping), deleteGraph: removal.deleteGraph});
+ for (const edit of cueEdits || []) editTimelineCueInTx(tx, {name: partName, cueId: resolveId(edit, 'cueId', 'sourceCueId', cloneReceipt?.cueMapping), layer: edit?.layer, startMs: edit?.startMs, lengthMs: edit?.lengthMs, label: edit?.label});
+ for (const edit of graphSettingEdits || []) {
+  const cueId = resolveId(edit, 'cueId', 'sourceCueId', cloneReceipt?.cueMapping), nodeId = resolveId(edit, 'nodeId', 'sourceNodeId', cloneReceipt?.nodeMapping);
+  editCueGraphSettingInTx(tx, {name: partName, cueId, nodeId, key: edit?.key, value: edit?.value});
+ }
+ for (const cue of cues) {
+  const {layer, startMs, lengthMs, label} = cue || {};
+  const created = addShowTimelineCueInTx(tx, {name: partName, layer, startMs, lengthMs, label});
+  const item = {id: created.id, layer, startMs, lengthMs, label};
+  const selectedDonor = cue?.donor === undefined ? donor : cue.donor;
+  if (cue?.mixedGraph !== undefined) {
+   const assembled = await assembleMixedCueGraphInTx(tx, {...cue.mixedGraph, name: partName, cueId: created.id});
+   opaqueWarnings.push(...assembled.warnings.filter(w => w.code === 'opaque_node_references_unverified'));
+   item.nodeIds = assembled.nodeIds;
+   for (const {nodeIndex, key, value} of cue.settings || []) {
+    if (nodeIndex >= assembled.nodeIds.length) throw Error(`Mixed graph has no node at index: ${nodeIndex}`);
+    editCueGraphSettingInTx(tx, {name: partName, cueId: created.id, nodeId: assembled.nodeIds[nodeIndex], key, value});
+   }
+  } else if (selectedDonor) {
+   const copied = await copyCueGraphInTx(tx, {name: partName, sourceName: selectedDonor.name, sourceCueId: selectedDonor.cueId, targetCueId: created.id, template: selectedDonor.file, templateSha256: selectedDonor.sha256, allowOpaqueNodeText: selectedDonor.allowOpaqueNodeText, skipStoppedWarnings: true});
+   opaqueWarnings.push(...copied.warnings.filter(w => w.code === 'opaque_node_references_unverified'));
+   item.idMap = copied.idMap;
+   for (const {nodeId, key, value} of cue.settings || []) {
+    if (!Object.hasOwn(copied.idMap, nodeId)) throw Error(`Donor graph has no node ID: ${nodeId}`);
+    editCueGraphSettingInTx(tx, {name: partName, cueId: created.id, nodeId: copied.idMap[nodeId], key, value});
+   }
+  }
+  for (const setting of cue.patchSettings || []) {
+   let nodeId;
+   if (cue.mixedGraph !== undefined) {
+    if (setting.nodeIndex >= item.nodeIds.length) throw Error(`Mixed graph has no node at index: ${setting.nodeIndex}`);
+    nodeId = item.nodeIds[setting.nodeIndex];
+   } else {
+    if (!Object.hasOwn(item.idMap, setting.nodeId)) throw Error(`Donor graph has no node ID: ${setting.nodeId}`);
+    nodeId = item.idMap[setting.nodeId];
+   }
+   const {template, templateFormat, templateSha256, templateNodeId, key, allowOpaqueNodeText} = setting;
+   const copiedSetting = await copyPatchSettingToCueInTx(tx, {name: partName, cueId: created.id, nodeId, template, templateFormat, templateSha256, templateNodeId, key, allowOpaqueNodeText});
+   opaqueWarnings.push(...(copiedSetting.warnings || []).filter(w => w.code === 'opaque_node_references_unverified'));
+  }
+  for (const setting of cue.postPatchSettings || []) {
+   let nodeId;
+   if (cue.mixedGraph !== undefined) {
+    if (setting.nodeIndex >= item.nodeIds.length) throw Error(`Mixed graph has no node at index: ${setting.nodeIndex}`);
+    nodeId = item.nodeIds[setting.nodeIndex];
+   } else {
+    if (!Object.hasOwn(item.idMap, setting.nodeId)) throw Error(`Donor graph has no node ID: ${setting.nodeId}`);
+    nodeId = item.idMap[setting.nodeId];
+   }
+   editCueGraphSettingInTx(tx, {name: partName, cueId: created.id, nodeId, key: setting.key, value: setting.value});
+  }
+  added.push(item);
+ }
+ if (set) {
+  if (set.createIfMissing) {
+   if (!set.name.toLowerCase().endsWith('.skls')) throw Error('Select a .skls part');
+   const sets = parseSetlist(tx.getPartText(set.name));
+   const matches = sets.filter(item => item.name === set.setName);
+   if (matches.length > 1) throw Error('Set name must occur exactly once');
+   if (matches.length === 0) editShowSetlistInTx(tx, {name: set.name, operation: 'create_set', newSetName: set.setName});
+  }
+  addShowSetlistTrackInTx(tx, {name: set.name, setName: set.setName, trackName});
+ }
+
+ const view = tx.snapshotView();
+ const warnings = [...compositionWarningsInSnapshot(view, [partName]), ...survivingOpaqueWarningsInSnapshot(view, opaqueWarnings)];
+ if (templateDonor !== undefined) await readTrackTemplateDonor(templateDonor);
+ const committed = await tx.commit({destination, tempPrefix: '.showkontrol-compose-'});
+ if (cloneReceipt) { const {warnings: ignored, ...receipt} = cloneReceipt; cloneReceipt = receipt; }
+ return {
+  destination,
+  sha256: committed.sha256,
+  ...(existing ? {existingPartName} : {trackName, partName}),
+  cues: added,
+  audioLanes: addedAudioLanes,
+  ...(editedAudioClips.length ? {audioClipEdits: editedAudioClips} : {}),
+  ...(removedAudioClips.length || removedAudioLanes.length ? {audioRemovals: {clips: removedAudioClips, lanes: removedAudioLanes}} : {}),
+  ...(laneOperations.length ? {audioLaneOperations: laneOperations} : {}),
+  ...(cloneReceipt ? {mediaClone: {...cloneReceipt, destination, sha256: committed.sha256}} : {}),
+  warnings,
+  ...(set ? {set} : {}),
+  ...(committed.cleanupWarning ? {cleanupWarning: committed.cleanupWarning} : {}),
+  note: 'Offline copy uses fixture-supported structures only. Media authoring and ShowKontrol compatibility are not validated.'
+ };
 }

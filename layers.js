@@ -10,7 +10,7 @@ function renameElement(xml,node,name){
  const match=attrs[0],replacement=match[0].replace(/(["'])(.*?)\1/s,(_,quote)=>quote+escaped+quote);
  return opening.slice(0,match.index)+replacement+opening.slice(match.index+match[0].length)+xml.slice(node.openEnd,node.end);
 }
-function transform(xml,{operation,layerName,newName,targetIndex}){
+export function transformTimelineLayerXml(xml,{operation,layerName,newName,targetIndex}){
  if(!['append','rename','move','remove'].includes(operation))throw Error('Unsupported layer operation');
  if(operation!=='move'&&targetIndex!==undefined)throw Error('Only move accepts targetIndex');
  if(['move','remove'].includes(operation)&&newName!==undefined)throw Error('Only append and rename accept newName');
@@ -83,8 +83,15 @@ export async function editTimelineLayerCopy({source,destination,sha256,format='s
   const show=await readShowSnapshot({file:source});if(show.sha256!==sha256)throw Error('Source changed since inspection');
   if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');xml=readSnapshotPart({snapshot:show,name}).text;
  }else throw Error('Format must be sktl or skshow');
- const {modified,index,layers}=transform(xml,{operation,layerName,newName,targetIndex});
+ const {modified,index,layers}=transformTimelineLayerXml(xml,{operation,layerName,newName,targetIndex});
  const edits=[{find:xml,replace:modified}];
  const result=format==='sktl'?await editXmlCopy({source,destination,sha256,edits}):await editShowPart({source,destination,sha256,name,edits});
  return {...result,operation,index,layers,note:'Changed an offline copy. Validate in ShowKontrol.'};
+}
+export function editTimelineLayerInTx(tx,{name,operation,layerName,newName,targetIndex}){
+ if(typeof name!=='string'||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {modified,index,layers}=transformTimelineLayerXml(xml,{operation,layerName,newName,targetIndex});
+ tx.setPartText(name,modified);
+ return {operation,index,layers};
 }

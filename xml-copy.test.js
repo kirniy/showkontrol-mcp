@@ -34,14 +34,22 @@ test('show parts use actual name and md5 attributes when lookalikes exist',async
  assert.equal(await readFile(source,'utf8'),original);
 });
 
-test('show part edits reject checksum text inside another attribute',async t=>{
+test('show part edits preserve checksum text inside another attribute and reject non-literal md5',async t=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'sk-xml-checksum-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- const source=path.join(dir,'in.skshow'),destination=path.join(dir,'out.skshow');
+ const source=path.join(dir,'in.skshow'),destination=path.join(dir,'out.skshow'),badSource=path.join(dir,'bad.skshow'),badDest=path.join(dir,'bad-out.skshow');
  const content='<root>old</root>',checksum=createHash('md5').update(content).digest('hex');
  await writeFile(source,`<skshow><part name="right.xml" note=" md5='${checksum}'" md5="${checksum}">${Buffer.from(content).toString('base64')}</part></skshow>`);
  const show=await inspectShow({file:source});
- await assert.rejects(editShowPart({source,destination,sha256:show.sha256,name:'right.xml',edits:[{find:'old',replace:'new'}]}),/checksum serialization/);
- await assert.rejects(readFile(destination),{code:'ENOENT'});
+ await editShowPart({source,destination,sha256:show.sha256,name:'right.xml',edits:[{find:'old',replace:'new'}]});
+ assert.equal((await readShowPart({file:destination,name:'right.xml'})).text,'<root>new</root>');
+ const out=await readFile(destination,'utf8');
+ assert.ok(out.includes(`note=" md5='${checksum}'"`));
+ assert.equal((await inspectShow({file:destination})).parts[0].valid,true);
+ const encoded=`&#x${checksum.charCodeAt(0).toString(16)};${checksum.slice(1)}`;
+ await writeFile(badSource,`<skshow><part name="right.xml" md5="${encoded}">${Buffer.from(content).toString('base64')}</part></skshow>`);
+ const badShow=await inspectShow({file:badSource});
+ await assert.rejects(editShowPart({source:badSource,destination:badDest,sha256:badShow.sha256,name:'right.xml',edits:[{find:'old',replace:'new'}]}),/checksum serialization/);
+ await assert.rejects(readFile(badDest),{code:'ENOENT'});
 });
 
 test('offline XML size limit defaults above 5 MiB and supports a configured cap',async t=>{
