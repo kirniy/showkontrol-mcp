@@ -4,6 +4,12 @@ import {writeFile, stat, open} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+
+const AUDIO_SOURCES = {'.wav': 'WAVE', '.wave': 'WAVE', '.mp3': 'MP3', '.flac': 'FLAC'};
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm', '.mpg', '.mpeg', '.wmv', '.ts', '.mts', '.m2ts', '.ogv', '.flv', '.3gp']);
+const PREFLIGHT_CONCURRENCY = 4;
+const FADE_EPSILON = 1e-9;
+
 function label(s) {
  if (/[\r\n\0"`]/.test(s)) throw Error('Names cannot contain quotes, backticks, line breaks, or NUL');
  return `"${s}"`;
@@ -43,10 +49,16 @@ export function renderRpp({markers = [], tracks = [], mediaTracks = [], projectN
    if (typeof item.file !== 'string' || !item.file.trim()) throw Error('Media item file path is required');
    const offset = item.sourceOffset ?? 0, fadeIn = item.fadeIn ?? 0, fadeOut = item.fadeOut ?? 0, volume = item.takeVolume ?? 1;
    if (![offset,fadeIn,fadeOut,volume].every(n=>Number.isFinite(n) && n>=0)) throw Error('Media offset, fade durations and take volume must be non-negative finite numbers');
-   if (fadeIn > item.duration || fadeOut > item.duration) throw Error('Fade durations must not exceed item duration');
+   if (fadeIn > item.duration || fadeOut > item.duration || fadeIn + fadeOut > item.duration + FADE_EPSILON * Math.max(1, item.duration)) throw Error('Fade durations must not exceed item duration');
    const ext = path.extname(item.file).toLowerCase();
-   const sourceType=track.kind==='video'?'VIDEO':({'.wav':'WAVE','.wave':'WAVE','.mp3':'MP3','.flac':'FLAC'}[ext]);
-   if (!sourceType) throw Error('Audio source must be WAV, MP3, or FLAC');
+   let sourceType;
+   if (track.kind === 'video') {
+    if (!VIDEO_EXTENSIONS.has(ext)) throw Error('Video source must be a supported video format (MP4, MOV, M4V, MKV, AVI, WebM, MPG, WMV, TS, OGV, FLV, or 3GP)');
+    sourceType = 'VIDEO';
+   } else {
+    sourceType = AUDIO_SOURCES[ext];
+    if (!sourceType) throw Error('Audio source must be WAV, MP3, or FLAC');
+   }
    const takeName=item.name ?? path.basename(item.file);
    if(typeof takeName!=='string'||!takeName.trim())throw Error('Media item name cannot be empty');
    lines.push('    <ITEM', `      POSITION ${item.seconds}`, `      LENGTH ${item.duration}`, '      LOOP 0', `      FADEIN 0 ${fadeIn} 0 1 0 0`, `      FADEOUT 0 ${fadeOut} 0 1 0 0`, `      NAME ${label(takeName)}`, `      VOLPAN 1 0 ${volume} -1`, `      SOFFS ${offset}`, '      PLAYRATE 1 1 0 -1 0 0.0025', `      <SOURCE ${sourceType}`, `        FILE ${label(item.file)}`, '      >', '    >');
@@ -113,44 +125,78 @@ export async function preflightRppMedia({file, mediaTracks, probeDurations = fal
   }
  }
  renderRpp({mediaTracks});
- const findings = [];
- const durationCache = new Map();
+
+ // Collect items in exact output order; open and verify every path with bounded concurrency,
+ // deduplicating only the ffprobe duration probe by opened (dev, ino) identity.
+ const entries = [];
+ const baseDir = path.dirname(file);
+ for (const [trackIndex, track] of mediaTracks.entries()) {
+  for (const [itemIndex, item] of track.items.entries()) {
+   // Do not normalize `..`: the filesystem must traverse any preceding symlink first.
+   const checkedPath = path.isAbsolute(item.file) ? item.file : baseDir + path.sep + item.file;
+   entries.push({trackIndex, itemIndex, item, checkedPath, status: null, errorCode: undefined, duration: {status: probeDurations ? 'not_checked' : 'disabled'}, durationPromise: null});
+  }
+ }
+
  const deadline = performance.now() + 5000;
- for (const [trackIndex, track] of mediaTracks.entries()) for (const [itemIndex, item] of track.items.entries()) {
-  // Do not normalize `..`: the filesystem must traverse any preceding symlink first.
-  const checkedPath = path.isAbsolute(item.file) ? item.file : path.dirname(file) + path.sep + item.file;
-  let status, errorCode, handle, identity;
+ let ffprobeUnavailable = false;
+ const durationPromises = new Map();
+ let nextEntry = 0;
+ const checkEntry = async entry => {
+  let handle, identity;
   try {
-   const info = await stat(checkedPath, {bigint:true}); // Follows symlinks, including their errors.
-   if (!info.isFile()) status = 'not_regular_file';
-   else {
+   const info = await stat(entry.checkedPath, {bigint: true}); // Follows symlinks, including their errors.
+   if (!info.isFile()) {
+    entry.status = 'not_regular_file';
+   } else {
     // O_NONBLOCK: a FIFO swapped in after stat must not block the open; fstat below rejects it.
-    handle = await open(checkedPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    const opened = await handle.stat({bigint:true});
-    if (opened.isFile() && opened.dev === info.dev && opened.ino === info.ino) { status = 'readable'; identity = `${opened.dev}:${opened.ino}`; }
-    else status = 'changed_during_check';
+    handle = await open(entry.checkedPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const opened = await handle.stat({bigint: true});
+    if (opened.isFile() && opened.dev === info.dev && opened.ino === info.ino) {
+     entry.status = 'readable';
+     identity = `${opened.dev}:${opened.ino}`;
+    } else {
+     entry.status = 'changed_during_check';
+    }
    }
   } catch (error) {
-   errorCode = typeof error.code === 'string' ? error.code : 'UNKNOWN';
-   status = errorCode === 'ENOENT' || errorCode === 'ENOTDIR' ? 'not_found_at_checked_path' : 'check_failed';
+   entry.errorCode = typeof error.code === 'string' ? error.code : 'UNKNOWN';
+   entry.status = entry.errorCode === 'ENOENT' || entry.errorCode === 'ENOTDIR' ? 'not_found_at_checked_path' : 'check_failed';
   }
-  let duration = {status:probeDurations ? 'not_checked' : 'disabled'};
   try {
-   if (probeDurations && status === 'readable') {
-    // The same file reached by several paths is probed once.
-    if (durationCache.has(identity)) duration = {...durationCache.get(identity)};
-    else {
+   if (probeDurations && entry.status === 'readable') {
+    // The same file reached by several paths is probed once; concurrent aliases share the in-flight probe without holding an fd or worker slot.
+    if (durationPromises.has(identity)) {
+     entry.durationPromise = durationPromises.get(identity);
+    } else if (ffprobeUnavailable) {
+     entry.duration = {status: 'unavailable'};
+    } else {
      const remaining = Math.floor(deadline - performance.now());
      if (remaining > 0) {
-      duration = await probeDuration(handle.fd, remaining);
-      durationCache.set(identity, duration);
-      duration = {...duration};
+      let resolveShared;
+      const shared = new Promise(resolve => { resolveShared = resolve; });
+      durationPromises.set(identity, shared);
+      entry.durationPromise = shared;
+      const probed = await probeDuration(handle.fd, remaining);
+      if (probed.status === 'unavailable') ffprobeUnavailable = true;
+      resolveShared(probed);
      }
     }
    }
-  } finally { await handle?.close(); }
+  } finally {
+   await handle?.close();
+  }
+ };
+ await Promise.all(Array.from({length: Math.min(PREFLIGHT_CONCURRENCY, entries.length)}, async () => {
+  while (nextEntry < entries.length) await checkEntry(entries[nextEntry++]);
+ }));
+
+ const findings = [];
+ for (const {trackIndex, itemIndex, item, checkedPath, status, errorCode, duration: baseDuration, durationPromise} of entries) {
+  const duration = durationPromise ? {...await durationPromise} : {...baseDuration};
   if (duration.status === 'known') duration.exceedsSource = (item.sourceOffset ?? 0) + item.duration > duration.seconds;
-  findings.push({trackIndex,itemIndex,file:item.file,checkedPath,status,...(errorCode ? {errorCode} : {}),duration});
+  findings.push({trackIndex, itemIndex, file: item.file, checkedPath, status, ...(errorCode ? {errorCode} : {}), duration});
  }
+
  return {file,findings,limitations:['Only the exact absolute path or path relative to the intended RPP directory was checked on this computer. ShowKontrol may search additional locations.','Readable means the file opened for reading at the time of the call; this can change. Symlinks are followed.','Duration is optional and depends on ffprobe reading the opened file through a descriptor (ffprobe with the fd protocol). ffprobe may open no other file, so a playlist or manifest that names other media reports an unknown duration. Unknown or unavailable duration does not indicate whether the item fits. Media format, codec, and import into ShowKontrol are not verified.']};
 }
