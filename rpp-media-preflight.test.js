@@ -33,7 +33,12 @@ test('preflight checks exact paths, symlinks and duplicates without writing', as
 test('preflight shares render validation and applies bounds', async () => {
  const file = '/tmp/future.rpp';
  await assert.rejects(preflightRppMedia({file,mediaTracks:[track([item('bad.ogg')])]}),/Audio source/);
+ await assert.rejects(preflightRppMedia({file,mediaTracks:[{name:'Vid',kind:'video',items:[item('bad.m3u8')]}]}),/Video source/);
+ await assert.rejects(preflightRppMedia({file,mediaTracks:[{name:'Vid',kind:'video',items:[item('bad.txt')]}]}),/Video source/);
  await assert.rejects(preflightRppMedia({file,mediaTracks:[track([{...item('ok.wav'),fadeIn:2}])]}),/Fade durations/);
+ await assert.rejects(preflightRppMedia({file,mediaTracks:[track([{...item('ok.wav'),duration:1,fadeIn:0.6,fadeOut:0.6}])]}),/Fade durations/);
+ const boundary = await preflightRppMedia({file,mediaTracks:[track([{...item('ok.wav'),duration:0.3,fadeIn:0.1,fadeOut:0.2}])]});
+ assert.equal(boundary.findings.length,1);
  await assert.rejects(preflightRppMedia({file:'relative.rpp',mediaTracks:[track([item('ok.wav')])]}),/absolute path/);
  await assert.rejects(preflightRppMedia({file,mediaTracks:[track(Array.from({length:501},()=>item('ok.wav')))]}),/500/);
 });
@@ -69,7 +74,7 @@ test('MCP exposes the read-only preflight and returns per-item results', async t
 const fakeProbe = async (dir, body) => {
  const bin = path.join(dir,'bin');
  await mkdir(bin,{recursive:true});
- await writeFile(path.join(bin,'ffprobe'), `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done > "$PROBE_ARGS_FILE"\nIFS= read -r content <&3\n${body}\n`, {mode:0o755});
+ await writeFile(path.join(bin,'ffprobe'), `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done > "$PROBE_ARGS_FILE.$$" && /bin/mv "$PROBE_ARGS_FILE.$$" "$PROBE_ARGS_FILE"\nIFS= read -r content <&3\n${body}\n`, {mode:0o755});
  return bin;
 };
 const withEnv = (t, values) => {
@@ -118,24 +123,29 @@ test('optional duration probe reads the opened file through descriptor 3 and rep
 test('duration probes reuse one file reached by several paths and stop the process group after the budget', async t => {
  const dir = await mkdtemp(path.join(os.tmpdir(),'rpp-probe-budget-'));
  t.after(()=>rm(dir,{recursive:true,force:true}));
- // `slow` forks a child that would keep running and keep the pipes open if only the script were killed.
- const bin = await fakeProbe(dir, 'case "$content" in slow) /bin/sleep 30 & printf "%s" "$!" > "$PROBE_CHILD_FILE"; wait; exit 0;; esac\nprintf x >> "$PROBE_COUNT_FILE"\nprintf "2\\n"');
- for (const name of ['same.wav','slow.wav','later.wav']) await writeFile(path.join(dir,name),name.slice(0,-4) + '\n');
+ // `slow*` forks a child that would keep running and keep the pipes open if only the script were killed.
+ // 4 distinct slow files saturate bounded concurrency (4) so `later.wav` waits until the shared budget expires.
+ const bin = await fakeProbe(dir, 'case "$content" in slow*) /bin/sleep 30 & printf "%s\\n" "$!" >> "$PROBE_CHILD_FILE"; wait; exit 0;; esac\nprintf x >> "$PROBE_COUNT_FILE"\nprintf "2\\n"');
+ const slowNames = ['slow0.wav','slow1.wav','slow2.wav','slow3.wav'];
+ for (const name of ['same.wav',...slowNames,'later.wav']) await writeFile(path.join(dir,name),name.slice(0,-4) + '\n');
  await symlink(path.join(dir,'same.wav'),path.join(dir,'alias.wav'));
  withEnv(t,{PATH:bin,PROBE_ARGS_FILE:path.join(dir,'args'),PROBE_COUNT_FILE:path.join(dir,'count'),PROBE_CHILD_FILE:path.join(dir,'child')});
  const started = performance.now();
- const result = await preflightRppMedia({file:path.join(dir,'project.rpp'),mediaTracks:[track([item('same.wav'),{...item('same.wav'),duration:3},item('alias.wav'),item(path.join(dir,'same.wav')),item('slow.wav'),item('later.wav')])],probeDurations:true});
+ const result = await preflightRppMedia({file:path.join(dir,'project.rpp'),mediaTracks:[track([item('same.wav'),{...item('same.wav'),duration:3},item('alias.wav'),item(path.join(dir,'same.wav')),...slowNames.map(item),item('later.wav')])],probeDurations:true});
  const elapsed = performance.now() - started;
  assert.deepEqual(result.findings.map(x=>x.duration),[
   {status:'known',seconds:2,exceedsSource:false}, {status:'known',seconds:2,exceedsSource:true}, {status:'known',seconds:2,exceedsSource:false}, {status:'known',seconds:2,exceedsSource:false},
-  {status:'unknown',reason:'timeout'}, {status:'not_checked'}
+  ...slowNames.map(()=>({status:'unknown',reason:'timeout'})), {status:'not_checked'}
  ]);
  assert.ok(elapsed < 7000, `preflight took ${elapsed} ms`);
  assert.equal(await readFile(process.env.PROBE_COUNT_FILE,'utf8'),'x');
- const child = Number(await readFile(process.env.PROBE_CHILD_FILE,'utf8'));
- let alive = true;
- for (let i = 0; alive && i < 50; i++) { try { process.kill(child,0); await new Promise(r=>setTimeout(r,20)); } catch (error) { assert.equal(error.code,'ESRCH'); alive = false; } }
- assert.equal(alive,false,'forked probe child survived the timeout');
+ const children = (await readFile(process.env.PROBE_CHILD_FILE,'utf8')).trim().split('\n').map(Number).filter(Boolean);
+ assert.equal(children.length, slowNames.length);
+ for (const child of children) {
+  let alive = true;
+  for (let i = 0; alive && i < 50; i++) { try { process.kill(child,0); await new Promise(r=>setTimeout(r,20)); } catch (error) { assert.equal(error.code,'ESRCH'); alive = false; } }
+  assert.equal(alive,false,'forked probe child survived the timeout');
+ }
 });
 
 test('readability comes from opening the file; FIFOs are not opened and unreadable files fail the check', async t => {
@@ -189,7 +199,7 @@ test('real ffprobe does not open media named by a local manifest or playlist', {
  const dir = await mkdtemp(path.join(os.tmpdir(),'rpp-real-nested-'));
  t.after(()=>rm(dir,{recursive:true,force:true}));
  const cases = [];
- for (const [kind,name,build] of [['audio','dash.wav',mpd],['video','hls.m3u8',hls],['audio','concat.flac',ffconcat]]) for (const form of ['relative','absolute','file_url']) {
+ for (const [kind,name,build] of [['audio','dash.wav',mpd],['video','hls.mp4',hls],['audio','concat.flac',ffconcat]]) for (const form of ['relative','absolute','file_url']) {
   const segment = `${name}-${form}.m4a`;
   execFileSync('mkfifo',[path.join(dir,segment)]);
   const ref = form === 'relative' ? segment : form === 'absolute' ? path.join(dir,segment) : 'file:' + path.join(dir,segment);

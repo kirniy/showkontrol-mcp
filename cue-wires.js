@@ -10,14 +10,10 @@ function graphInfo(xml,cueId){
  for(const c of connections){const a=c.attributes;if(!ids.has(a.fromNode)||!ids.has(a.toNode)||!/^(?:0|[1-9]\d*)$/.test(a.fromPin||'')||!/^(?:0|[1-9]\d*)$/.test(a.toPin||''))throw Error('Graph has invalid connection references or pins');}
  return {graph:graphs[0],nodes,connections};
 }
-export async function editCueGraphWireCopy({source,destination,format,sha256,name,cueId,operation,fromNode,toNode}){
- if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+
+export function editCueGraphWireXml(xml,{cueId,operation,fromNode,toNode}){
  if(!['add','remove'].includes(operation))throw Error('Operation must be add or remove');
  if(typeof cueId!=='string'||!cueId||!/^[A-Za-z0-9_.:-]+$/.test(fromNode||'')||!/^[A-Za-z0-9_.:-]+$/.test(toNode||''))throw Error('Valid cue and node IDs are required');
- let xml,actual;if(format==='skshow'){
-  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
- }else ({xml,sha256:actual}=await inspectXml({file:source}));
- if(actual!==sha256)throw Error('Source changed since inspection');
  const before=graphInfo(xml,cueId),from=before.nodes.find(n=>n.attributes.id===fromNode),to=before.nodes.find(n=>n.attributes.id===toNode);if(!from||!to)throw Error('Both connection nodes must exist');
  const f=from.attributes,t=to.attributes,processor=n=>n.type==='processor'&&n.kind==='',osc=n=>n.type==='generator'&&n.kind==='OSC';
  const fixture=(f.type==='groupin'&&t.type==='trigger')||(f.type==='trigger'&&t.type==='action');
@@ -32,6 +28,26 @@ export async function editCueGraphWireCopy({source,destination,format,sha256,nam
  }
  const after=graphInfo(modified,cueId),actualCount=after.connections.filter(c=>equal(c.attributes)).length;
  if(actualCount!==(operation==='add'?1:0)||after.connections.length!==before.connections.length+(operation==='add'?1:-1)||JSON.stringify(after.nodes.map(n=>n.attributes))!==JSON.stringify(before.nodes.map(n=>n.attributes)))throw Error('Graph wire edit did not produce expected result');
+ return {modified,candidate};
+}
+
+export function editCueGraphWireInTx(tx,{name,cueId,operation,fromNode,toNode}){
+ if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');
+ const xml=tx.getPartText(name);
+ const {modified,candidate}=editCueGraphWireXml(xml,{cueId,operation,fromNode,toNode});
+ tx.setPartText(name,modified);
+ return {cueId,operation,fromNode,fromPin:0,toNode,toPin:0,candidate};
+}
+
+export async function editCueGraphWireCopy({source,destination,format,sha256,name,cueId,operation,fromNode,toNode}){
+ if(!['sktl','skshow'].includes(format))throw Error('Format must be sktl or skshow');
+ if(!['add','remove'].includes(operation))throw Error('Operation must be add or remove');
+ if(typeof cueId!=='string'||!cueId||!/^[A-Za-z0-9_.:-]+$/.test(fromNode||'')||!/^[A-Za-z0-9_.:-]+$/.test(toNode||''))throw Error('Valid cue and node IDs are required');
+ let xml,actual;if(format==='skshow'){
+  if(!name||!name.toLowerCase().endsWith('.sktl'))throw Error('Select a .sktl part');const show=await readShowSnapshot({file:source});if(!show.parts.every(p=>p.valid))throw Error('A part MD5 does not match');actual=show.sha256;xml=readSnapshotPart({snapshot:show,name}).text;
+ }else ({xml,sha256:actual}=await inspectXml({file:source}));
+ if(actual!==sha256)throw Error('Source changed since inspection');
+ const {modified,candidate}=editCueGraphWireXml(xml,{cueId,operation,fromNode,toNode});
  const args={source,destination,sha256,edits:[{find:xml,replace:modified}]};const result=format==='skshow'?await editShowPart({...args,name}):await editXmlCopy(args);
  return {...result,cueId,operation,fromNode,fromPin:0,toNode,toPin:0,note:candidate?'Changed a candidate pin 0 connection in an offline cue graph. Cue graph acceptance and execution are unverified in ShowKontrol.':'Changed a fixture-supported pin 0 connection in an offline cue graph. Validate operation in ShowKontrol.'};
 }

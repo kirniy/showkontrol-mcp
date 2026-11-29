@@ -32,11 +32,8 @@ function findReferences(xml,pattern,idSet){
  parser.write(xml).close();return found;
 }
 
-// This scan identifies literal references only. It cannot prove that a cue is unused.
-export async function scanCueReferences({file,name,cueId,sha256}) {
+export function scanCueReferencesInSnapshot(snapshot,{file=snapshot.file,name,cueId}){
  if(typeof name!=='string'||name.length>MAX_IDENTIFIER_LENGTH||!name.toLowerCase().endsWith('.sktl')||typeof cueId!=='string'||!cueId||cueId.length>MAX_IDENTIFIER_LENGTH)throw Error('Select a timeline and cue ID');
- const snapshot=await readShowSnapshot({file});
- if(sha256!==undefined&&snapshot.sha256!==sha256)throw Error('Source changed since inspection');
  if(snapshot.parts.some(p=>!p.valid))throw Error('A part MD5 does not match');
  if(snapshot.parts.filter(p=>p.name===name).length!==1)throw Error('Part name must match exactly one part');
  if(snapshot.parts.some(p=>p.name.length>MAX_IDENTIFIER_LENGTH))throw Error('Part name exceeds scan limit');
@@ -44,7 +41,8 @@ export async function scanCueReferences({file,name,cueId,sha256}) {
  const diagnostic=(part,reason)=>{diagnosticsTotal++;if(diagnostics.length<MAX_RESULTS)diagnostics.push({part,reason});};
  for(const part of snapshot.parts){
   let text;
-  try{text=new TextDecoder('utf-8',{fatal:true}).decode(part.bytes);}catch{diagnostic(part.name,'Part is not UTF-8 text');continue;}
+  if(part.textCache!==undefined)text=part.textCache;
+  else {try{text=new TextDecoder('utf-8',{fatal:true}).decode(part.bytes);}catch{diagnostic(part.name,'Part is not UTF-8 text');continue;}}
   try{decoded.push({name:part.name,text,root:parseXmlSpans(text)});}catch{diagnostic(part.name,'Part is not valid supported XML');}
  }
  const target=decoded.find(p=>p.name===name);
@@ -72,4 +70,12 @@ export async function scanCueReferences({file,name,cueId,sha256}) {
   }
  }
  return {file,sha256:snapshot.sha256,name,cueId,nodeIds,references,referencesTotal,referencesTruncated:referencesTotal>references.length,diagnostics,diagnosticsTotal,diagnosticsTruncated:diagnosticsTotal>diagnostics.length,complete:false,note:'Literal XML references only; encoded, computed, external and binary references may be missed.'};
+}
+
+// This scan identifies literal references only. It cannot prove that a cue is unused.
+export async function scanCueReferences({file,name,cueId,sha256}) {
+ if(typeof name!=='string'||name.length>MAX_IDENTIFIER_LENGTH||!name.toLowerCase().endsWith('.sktl')||typeof cueId!=='string'||!cueId||cueId.length>MAX_IDENTIFIER_LENGTH)throw Error('Select a timeline and cue ID');
+ const snapshot=await readShowSnapshot({file});
+ if(sha256!==undefined&&snapshot.sha256!==sha256)throw Error('Source changed since inspection');
+ return scanCueReferencesInSnapshot(snapshot,{file,name,cueId});
 }
